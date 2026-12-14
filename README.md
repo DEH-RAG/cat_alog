@@ -52,7 +52,7 @@ The phase behaves as follows:
 | `catalog.summary_empty` | a card point has an empty or whitespace-only `page_content` or `full_card` |
 | `catalog.stale_metadata` | a card point carries chunk-only metadata keys (`source_chunks`, `page`, `page_number`, `chunk_index`) |
 
-The diagnosis is read-only: it never writes, never recomputes segment counts, and never calls `process` or `delete`. It returns `status="ok"` when there are no findings, `status="findings"` otherwise, and `status="failed"` with the reason when the read raises.
+The diagnosis is read-only: it never writes, never recomputes segment counts, and never calls `process` or `delete`. It returns `status="ok"` when there are no findings, `status="findings"` otherwise, and `status="failed"` with the reason when the read raises. These codes are the `catalog.*` family of the extended doctor catalog (v1.1).
 
 ## Settings
 
