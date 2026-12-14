@@ -42,6 +42,18 @@ The phase behaves as follows:
 - **Card identity is the point id, not the metadata flags**: a stored record is a catalogue card only when its point id equals the deterministic id its own `source`/`chat_id`/`chunk_index`/`start_index` describes. A source chunk that merely carries `is_catalogue_card`/`full_card` (stale or inherited metadata) is a chunk: the card-only keys are stripped and it is summarized normally, so a single-chunk source can never make the phase loop `not_ready`. The same identity test guards both purge paths, so a chunk is never deleted as a card.
 - **Result contract**: `PhaseResult(status="done")` when the card is stored; `PhaseResult(status="done", warnings=[{"code": "empty-extraction", "message": "..."}], processed=0)` when the phase RAN over existing chunks but produced no card (a tiny/structural document may legitimately yield none — the phase is complete, not retried, and dependents are not blocked); `PhaseResult(status="not_ready", retry_after=5)` while the source's points are still absent; and an exception (e.g. the LLM failing) is a permanent `PhaseResult(status="error", reason=...)`.
 
+### Card diagnostics
+
+`CatalogCardsPhase.diagnose(source, cat)` inspects the catalogue cards the phase produced for a source and returns a `PhaseDiagnosis`. It honors `applies_to` first: when the phase does not apply it returns `status="skipped"` with the reason and reads nothing. Otherwise it reads the source's card points and chunk points from the source's collection (`DECLARATIVE` for agent-scoped sources, `EPISODIC` for chat-scoped ones) and reports these warning codes:
+
+| Code | Signal |
+|---|---|
+| `catalog.card_missing` | chunks exist for the source but no catalogue card does |
+| `catalog.summary_empty` | a card point has an empty or whitespace-only `page_content` or `full_card` |
+| `catalog.stale_metadata` | a card point carries chunk-only metadata keys (`source_chunks`, `page`, `page_number`, `chunk_index`) |
+
+The diagnosis is read-only: it never writes, never recomputes segment counts, and never calls `process` or `delete`. It returns `status="ok"` when there are no findings, `status="findings"` otherwise, and `status="failed"` with the reason when the read raises.
+
 ## Settings
 
 | Key | Default | Description |
