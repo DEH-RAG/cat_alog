@@ -7,6 +7,7 @@ from datetime import datetime
 from pydantic import BaseModel, Field
 from cat import hook, plugin, tool, log, AgenticWorkflowTask
 from cat.rabbit_hole.chunks import read_source_bytes
+from cat.rabbit_hole.diagnosis import Finding, PhaseDiagnosis, is_chunk_point
 from cat.rabbit_hole.phases import IngestionPhase, IngestionSource, PhaseResult
 from cat.rabbit_hole.split import split_oversized
 from cat.services.memory.models import VectorMemoryType, PointStruct
@@ -285,6 +286,17 @@ _CARD_METADATA_KEYS = (
     "is_catalogue_card",
     "is_catalogue_card_segment",
     "full_card",
+)
+
+#: Metadata keys that belong to a source chunk, not to a catalogue card. A card
+#: point carrying any of them has stale chunk metadata (inherited from the
+#: first-chunk seed or a legacy write). ``start_index`` is NOT here: card
+#: segments legitimately carry it as their offset inside the card text.
+_CHUNK_ONLY_METADATA_KEYS = (
+    "source_chunks",
+    "page",
+    "page_number",
+    "chunk_index",
 )
 
 
@@ -798,6 +810,96 @@ class CatalogCardsPhase(IngestionPhase):
             f"cat_alog: phase catalog_cards deleted {removed} "
             f"catalogue-card segment(s) for '{source.name}'"
         )
+
+    async def diagnose(self, source: IngestionSource, cat) -> PhaseDiagnosis:
+        """Diagnose the catalogue cards the phase produced for the source (read-only).
+
+        Reads the source's card points and chunk points from its collection and
+        reports a missing card, an empty card summary or stale chunk metadata on
+        a card. Never recomputes segment counts and never writes."""
+        applies, reason = await self.applies_to(source, cat)
+        if not applies:
+            return PhaseDiagnosis(phase_id=self.id, status="skipped", reason=reason)
+        try:
+            handler = cat.vector_memory_handler
+            collection = str(
+                VectorMemoryType.DECLARATIVE
+                if source.chat_id is None
+                else VectorMemoryType.EPISODIC
+            )
+            card_records, _ = await handler.get_all_tenant_points(
+                collection,
+                metadata={"source": source.name, "is_catalogue_card": True},
+                with_vectors=False,
+            )
+            source_records, _ = await handler.get_all_tenant_points(
+                collection,
+                metadata={"source": source.name},
+                with_vectors=False,
+            )
+            cards = [
+                record for record in (card_records or [])
+                if ((record.payload or {}).get("metadata") or {}).get("is_catalogue_card")
+            ]
+            chunks = [
+                record for record in (source_records or [])
+                if is_chunk_point((record.payload or {}).get("metadata") or {})
+            ]
+            findings: List[Finding] = []
+            if chunks and not cards:
+                findings.append(Finding(
+                    code="catalog.card_missing",
+                    severity="warning",
+                    detail=(
+                        f"The source {source.name} has {len(chunks)} chunk point(s) "
+                        "but no catalogue card"
+                    ),
+                    count=len(chunks),
+                ))
+            empty_cards = 0
+            stale_cards = 0
+            stale_keys = set()
+            for record in cards:
+                payload = record.payload or {}
+                meta = payload.get("metadata") or {}
+                page_content = payload.get("page_content") or ""
+                full_card = meta.get("full_card") or ""
+                if not str(page_content).strip() or not str(full_card).strip():
+                    empty_cards += 1
+                present_chunk_keys = [
+                    key for key in _CHUNK_ONLY_METADATA_KEYS if key in meta
+                ]
+                if present_chunk_keys:
+                    stale_cards += 1
+                    stale_keys.update(present_chunk_keys)
+            if empty_cards:
+                findings.append(Finding(
+                    code="catalog.summary_empty",
+                    severity="warning",
+                    detail=(
+                        f"{empty_cards} catalogue card point(s) for the source "
+                        f"{source.name} have an empty page_content or full_card"
+                    ),
+                    count=empty_cards,
+                ))
+            if stale_cards:
+                findings.append(Finding(
+                    code="catalog.stale_metadata",
+                    severity="warning",
+                    detail=(
+                        f"{stale_cards} catalogue card point(s) for the source "
+                        f"{source.name} carry chunk-only metadata keys: "
+                        f"{', '.join(sorted(stale_keys))}"
+                    ),
+                    count=stale_cards,
+                ))
+            return PhaseDiagnosis(
+                phase_id=self.id,
+                status="ok" if not findings else "findings",
+                findings=tuple(findings),
+            )
+        except Exception as e:  # noqa: BLE001 - the orchestrator reports a failed phase
+            return PhaseDiagnosis(phase_id=self.id, status="failed", reason=str(e))
 
 
 @hook(priority=10)
