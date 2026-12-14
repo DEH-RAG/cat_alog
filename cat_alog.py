@@ -827,14 +827,17 @@ class CatalogCardsPhase(IngestionPhase):
                 if source.chat_id is None
                 else VectorMemoryType.EPISODIC
             )
+            source_filter = {"source": source.name} | (
+                {"chat_id": source.chat_id} if source.chat_id is not None else {}
+            )
             card_records, _ = await handler.get_all_tenant_points(
                 collection,
-                metadata={"source": source.name, "is_catalogue_card": True},
+                metadata={**source_filter, "is_catalogue_card": True},
                 with_vectors=False,
             )
             source_records, _ = await handler.get_all_tenant_points(
                 collection,
-                metadata={"source": source.name},
+                metadata=source_filter,
                 with_vectors=False,
             )
             cards = [

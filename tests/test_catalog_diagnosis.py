@@ -138,6 +138,20 @@ if __name__ == "__main__":
             collection == "episodic" for collection, _, _ in store.calls
         ), store.calls
 
+    async def test_chat_scoped_metadata_filters_include_chat_id():
+        card = _card("chat.pdf", chat_id="chat1")
+        diagnosis, store = await _diagnose(
+            [card, _chunk("chat.pdf", chat_id="chat1")],
+            name="chat.pdf",
+            chat_id="chat1",
+        )
+        assert diagnosis.status == "ok", diagnosis
+        filters = [metadata for _, metadata, _ in store.calls]
+        assert filters == [
+            {"source": "chat.pdf", "chat_id": "chat1", "is_catalogue_card": True},
+            {"source": "chat.pdf", "chat_id": "chat1"},
+        ], filters
+
     async def test_card_missing_with_chunks():
         diagnosis, store = await _diagnose([
             _chunk("report.pdf"),
