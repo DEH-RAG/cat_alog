@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 import mimetypes
 import os
 import uuid
@@ -6,12 +8,24 @@ from typing import Any, List, Tuple, Optional, Dict
 from datetime import datetime
 from pydantic import BaseModel, Field
 from cat import hook, plugin, tool, log, AgenticWorkflowTask
+from cat.rabbit_hole import chunks
 from cat.rabbit_hole.chunks import read_source_bytes
 from cat.rabbit_hole.diagnosis import Finding, PhaseDiagnosis, is_chunk_point
-from cat.rabbit_hole.phases import IngestionPhase, IngestionSource, PhaseResult
+from cat.rabbit_hole.phases import (
+    IngestionPhase,
+    IngestionSource,
+    PhaseResult,
+    ReuseDonor,
+    ReuseStale,
+)
 from cat.rabbit_hole.split import split_oversized
 from cat.services.memory.models import VectorMemoryType, PointStruct
 from langchain_core.documents.base import Document
+
+
+def _canonical(value: Any) -> str:
+    """Canonical JSON spelling of a value, matching the core phase reuse keys."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=False)
 
 
 class CatAlogSettings(BaseModel):
@@ -355,6 +369,25 @@ def _is_catalogue_card_record(meta: Dict, point_id: "Optional[str]", agent_key: 
         return False
     expected = _catalogue_card_id_from_metadata(meta, agent_key)
     return expected is not None and _normalize_point_id(point_id) == _normalize_point_id(expected)
+
+
+def _is_card_like_payload(payload: Dict, point_id: "Optional[str]", agent_key: str) -> bool:
+    """Whether a stored payload is a catalogue card point, even with a non-canonical id.
+
+    The embedding phase copies every donor point (card segments included) with
+    a fresh uuid id, so a copied card can carry the card metadata at an id that
+    is not the deterministic card id. Such a point is still a card when its
+    ``page_content`` is a slice of its own ``full_card``; a source chunk that
+    merely inherited stale card metadata has unrelated content and is kept.
+    """
+    meta = payload.get("metadata") or {}
+    if _is_catalogue_card_record(meta, point_id, agent_key):
+        return True
+    if not meta.get("is_catalogue_card"):
+        return False
+    full_card = str(meta.get("full_card") or "")
+    page_content = str(payload.get("page_content") or "")
+    return bool(full_card and page_content and page_content in full_card)
 
 
 def _strip_card_metadata_in_place(meta: Dict) -> Dict:
@@ -791,6 +824,147 @@ class CatalogCardsPhase(IngestionPhase):
     async def applies_to(self, source: IngestionSource, cat) -> Tuple[bool, Optional[str]]:
         """Capability check only: the catalogue has no per-agent enable flag."""
         return True, None
+
+    async def reuse_key(self, source: IngestionSource, cat) -> Optional[str]:
+        """Content key of the catalogue card: upstream parsing/embedding keys + phase settings.
+
+        The source name is deliberately excluded: two sources with the same
+        bytes, content type, upstream reuse keys and catalogue settings produce
+        the same key, so the second can copy the first's card.
+        """
+        parsing_key = self.upstream_reuse_keys.get("parsing_chunking")
+        embedding_key = self.upstream_reuse_keys.get("embedding")
+        if not parsing_key or not embedding_key:
+            return None
+        settings = await self.settings(cat)
+        return hashlib.sha256(
+            f"{self.id}:{_canonical(settings)}:{parsing_key}:{embedding_key}".encode()
+        ).hexdigest()
+
+    async def _source_content_hash(self, source: IngestionSource, cat) -> Optional[str]:
+        """The content hash of the source's stored chunks, or None when they are unavailable."""
+        pending = getattr(getattr(cat, "rabbit_hole", None), "_pending_chunks", None)
+        if pending and pending[0] == source.name:
+            docs = pending[1]
+        else:
+            try:
+                docs, _ = await asyncio.to_thread(
+                    chunks.read_chunks,
+                    getattr(cat, "file_manager", None),
+                    source.agent_id,
+                    source.chat_id,
+                    source.name,
+                )
+            except Exception:  # noqa: BLE001 - no stored chunks: no dedup, the phase decides
+                return None
+        return next((doc.metadata.get("hash") for doc in docs if doc.metadata.get("hash")), None)
+
+    @staticmethod
+    def _copy_card_point(record, source: IngestionSource, index: int) -> PointStruct:
+        """A new card point with the donor's vector/payload, renamed for the source.
+
+        The id is the deterministic card id of the new source (derived from its
+        ``start_index`` when the card is segmented), so a copied card keeps the
+        canonical identity the purge and diagnosis paths rely on.
+        """
+        payload = dict(record.payload or {})
+        metadata = dict(payload.get("metadata") or {})
+        metadata["source"] = source.name
+        if source.chat_id is not None:
+            metadata["chat_id"] = source.chat_id
+        else:
+            metadata.pop("chat_id", None)
+        start_index = metadata.get("start_index")
+        if isinstance(start_index, bool) or not isinstance(start_index, int):
+            start_index = None
+        card_id = _catalogue_card_point_id(
+            source.agent_id, source.chat_id, source.name, index, start_index=start_index,
+        )
+        payload["id"] = card_id
+        payload["metadata"] = metadata
+        vector = getattr(record, "vector", None)
+        if vector is None and hasattr(record, "model_dump"):
+            vector = record.model_dump().get("vector")
+        return PointStruct(id=card_id, payload=payload, vector=vector)
+
+    async def copy(self, donor: ReuseDonor, source: IngestionSource, cat) -> Optional[PhaseResult]:
+        """Copy the donor's catalogue card (and its segments) for ``source``.
+
+        The donor card's content hash must match the source's stored chunks
+        hash; otherwise ``ReuseStale`` is raised so the engine drops the donor
+        and runs the phase. Card points already copied by the embedding phase
+        (fresh uuid ids) are replaced by the deterministic-id copies, never
+        duplicated. Returns None when the donor has no card points.
+        """
+        if donor.agent_id != source.agent_id:
+            return None
+        source_hash = await self._source_content_hash(source, cat)
+        if source_hash is None:
+            return None
+        handler = cat.vector_memory_handler
+        donor_collection = str(
+            VectorMemoryType.DECLARATIVE if donor.chat_id is None else VectorMemoryType.EPISODIC
+        )
+        try:
+            records, _ = await handler.get_all_tenant_points(
+                donor_collection,
+                metadata={"source": donor.name, "is_catalogue_card": True},
+                with_vectors=True,
+            )
+        except Exception as e:  # noqa: BLE001 - a read failure is a miss, never a failure of the phase
+            log.warning(
+                f"cat_alog: cannot read the catalogue-card donor '{donor.name}' "
+                f"for '{source.name}': {e}"
+            )
+            return None
+        donor_cards = []
+        for record in records or []:
+            payload = record.payload or {}
+            meta = payload.get("metadata") or {}
+            if not _is_catalogue_card_record(meta, _record_point_id(record), donor.agent_id):
+                continue
+            donor_cards.append(record)
+        if not donor_cards:
+            return None
+        hashes = {
+            ((record.payload or {}).get("metadata") or {}).get("hash")
+            for record in donor_cards
+        }
+        hashes.discard(None)
+        if hashes != {source_hash}:
+            raise ReuseStale(
+                f"the catalogue-card donor '{donor.name}' no longer holds these bytes"
+            )
+        donor_cards.sort(key=_point_order)
+        new_points = [
+            self._copy_card_point(record, source, index)
+            for index, record in enumerate(donor_cards)
+        ]
+        collection = str(
+            VectorMemoryType.DECLARATIVE if source.chat_id is None else VectorMemoryType.EPISODIC
+        )
+        existing, _ = await handler.get_all_tenant_points(
+            collection,
+            metadata={"source": source.name, "is_catalogue_card": True},
+            with_vectors=False,
+        )
+        new_ids = {point.id for point in new_points}
+        old_ids = []
+        for record in existing or []:
+            payload = record.payload or {}
+            point_id = _record_point_id(record)
+            if point_id is None or point_id in new_ids:
+                continue
+            if _is_card_like_payload(payload, point_id, source.agent_id):
+                old_ids.append(point_id)
+        await handler.add_points_to_tenant(collection, points=new_points)
+        if old_ids:
+            await handler.delete_tenant_points_by_ids(collection, old_ids)
+        log.info(
+            f"cat_alog: reused the catalogue card of '{donor.name}' for "
+            f"'{source.name}' ({len(new_points)} segment(s))"
+        )
+        return PhaseResult(status="done", processed=len(new_points))
 
     async def process(self, source: IngestionSource, cat) -> PhaseResult:
         """Build and store the source's cards (same generator as before)."""
