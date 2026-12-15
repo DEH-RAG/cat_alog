@@ -193,6 +193,7 @@ if __name__ == "__main__":
     rabbit_hole.__path__ = []
     sys.modules["cat.rabbit_hole"] = rabbit_hole
 
+    _load_core_module("cat.rabbit_hole.diagnosis", "cat/rabbit_hole/diagnosis.py")
     _load_core_module("cat.rabbit_hole.phases", "cat/rabbit_hole/phases.py")
     _load_core_module("cat.rabbit_hole.split", "cat/rabbit_hole/split.py")
 
