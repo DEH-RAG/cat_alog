@@ -321,6 +321,165 @@ if __name__ == "__main__":
         )
         assert result is None, "a donor without card points must let the phase process"
 
+    async def test_build_catalogue_card_drops_chunk_only_metadata():
+        seed = {
+            "source": "report.pdf",
+            "hash": "H",
+            "start_index": 12,
+            "custom": "keep",
+            "source_chunks": [{"text": "x"}],
+            "page": 3,
+            "page_number": 4,
+            "chunk_index": 2,
+            "is_catalogue_card": True,
+            "full_card": "stale",
+        }
+        card, metadata = cat_alog._build_catalogue_card(
+            "report.pdf", seed, "abstract", "summary"
+        )
+        for key in ("source_chunks", "page", "page_number", "chunk_index"):
+            assert key not in metadata, f"chunk-only key {key} leaked into the card"
+        assert metadata["source"] == "report.pdf"
+        assert metadata["hash"] == "H"
+        assert metadata["start_index"] == 12, "start_index must be preserved"
+        assert metadata["custom"] == "keep"
+        assert metadata["is_catalogue_card"] is True
+        assert metadata["full_card"] == card
+        assert "is_catalogue_card_segment" not in metadata
+        assert seed["chunk_index"] == 2, "the caller's seed must not be mutated"
+
+    async def test_copy_card_point_strips_legacy_chunk_only_metadata():
+        legacy_meta = {
+            "source": "donor.pdf",
+            "hash": "H",
+            "is_catalogue_card": True,
+            "is_catalogue_card_segment": True,
+            "full_card": "# CATALOGUE CARD\n\nbody\n",
+            "start_index": 7,
+            "source_chunks": [{"text": "x"}],
+            "page": 1,
+            "page_number": 2,
+            "chunk_index": 0,
+        }
+        record = SimpleNamespace(
+            id="legacy-id",
+            payload={"page_content": "body", "metadata": legacy_meta},
+            vector=[0.5],
+        )
+        point = cat_alog.CatalogCardsPhase._copy_card_point(
+            record, _source("copy.pdf"), 0
+        )
+        meta = point.payload["metadata"]
+        for key in ("source_chunks", "page", "page_number", "chunk_index"):
+            assert key not in meta, f"chunk-only key {key} survived the copy"
+        assert meta["source"] == "copy.pdf"
+        assert meta["full_card"] == legacy_meta["full_card"]
+        assert meta["is_catalogue_card"] is True
+        assert meta["is_catalogue_card_segment"] is True
+        assert meta["start_index"] == 7
+        assert point.id == cat_alog._catalogue_card_point_id(
+            "agent", None, "copy.pdf", 0, start_index=7
+        )
+        assert legacy_meta["chunk_index"] == 0, "the donor metadata must not be mutated"
+
+    async def test_built_and_copied_cards_have_no_stale_metadata_finding():
+        summary_calls.clear()
+        current_hash["value"] = "H"
+        store = FakeStore({DEC: [_chunk_record("donor.pdf", "H")]})
+        cat = FakeCat(store)
+        phase = cat_alog.CatalogCardsPhase()
+        donor = _source("donor.pdf")
+        assert (await phase.process(donor, cat)).status == "done"
+        built = await phase.diagnose(donor, cat)
+        assert built.status == "ok", built
+        assert "catalog.stale_metadata" not in [f.code for f in built.findings], built
+
+        copy_source = _source("copy.pdf")
+        assert (
+            await phase.copy(ReuseDonor("agent", None, "donor.pdf"), copy_source, cat)
+        ).status == "done"
+        copied = await phase.diagnose(copy_source, cat)
+        assert copied.status == "ok", copied
+        assert "catalog.stale_metadata" not in [f.code for f in copied.findings], copied
+
+    async def test_load_source_chunk_groups_ignores_other_source_records():
+        class LeakyStore:
+            async def get_all_tenant_points(
+                self, collection_name, metadata=None, limit=None, offset=None,
+                with_vectors=True,
+            ):
+                if collection_name != DEC:
+                    return [], None
+                return [
+                    _chunk_record("copy_2.pdf", "H", text="wanted body"),
+                    _chunk_record("copy.pdf", "H", text="other body"),
+                ], None
+
+        groups = await cat_alog._load_source_chunk_groups(
+            LeakyStore(), "copy_2.pdf", "agent"
+        )
+        assert len(groups) == 1, groups
+        _, _, points = groups[0]
+        assert [p.payload["metadata"]["source"] for p in points] == ["copy_2.pdf"], (
+            "a record of another source must never seed this source's card"
+        )
+
+    async def test_purge_removes_legacy_non_canonical_card_but_keeps_chunk():
+        legacy_card = SimpleNamespace(
+            id="legacy-random-uuid",
+            payload={
+                "page_content": "# CATALOGUE CARD\n\nbody\n",
+                "metadata": {
+                    "source": "legacy.pdf",
+                    "is_catalogue_card": True,
+                    "full_card": "# CATALOGUE CARD\n\nbody\n",
+                    "chunk_index": 0,
+                },
+            },
+        )
+        flagged_chunk = SimpleNamespace(
+            id="flagged-chunk",
+            payload={
+                "page_content": "real source body",
+                "metadata": {
+                    "source": "legacy.pdf",
+                    "is_catalogue_card": True,
+                    "full_card": "stale card",
+                    "chunk_index": 0,
+                },
+            },
+        )
+        store = FakeStore({DEC: [legacy_card, flagged_chunk]})
+        removed = await cat_alog._purge_existing_cards(
+            store, DEC, "legacy.pdf", None, "test", "agent"
+        )
+        assert removed == 1, removed
+        remaining = {record.id for record in store.by_collection[DEC]}
+        assert remaining == {"flagged-chunk"}, remaining
+
+    async def test_legacy_card_with_chunk_index_still_triggers_diagnostic():
+        current_hash["value"] = "H"
+        legacy = SimpleNamespace(
+            id=cat_alog._catalogue_card_point_id("agent", None, "legacy.pdf", 0),
+            payload={
+                "page_content": "# CATALOGUE CARD\n\nbody\n",
+                "metadata": {
+                    "source": "legacy.pdf",
+                    "is_catalogue_card": True,
+                    "full_card": "# CATALOGUE CARD\n\nbody\n",
+                    "chunk_index": 0,
+                },
+            },
+            vector=[0.1],
+        )
+        store = FakeStore({DEC: [legacy, _chunk_record("legacy.pdf", "H")]})
+        cat = FakeCat(store)
+        diagnosis = await cat_alog.CatalogCardsPhase().diagnose(
+            _source("legacy.pdf"), cat
+        )
+        assert diagnosis.status == "findings", diagnosis
+        assert "catalog.stale_metadata" in [f.code for f in diagnosis.findings], diagnosis
+
     TESTS = [
         value for key, value in dict(globals()).items()
         if key.startswith("test_") and asyncio.iscoroutinefunction(value)

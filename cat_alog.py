@@ -113,7 +113,7 @@ def _build_catalogue_card(source: str, metadata: Dict, abstract: str, summary: s
     )
 
     card_metadata = {
-        **_strip_card_metadata(metadata),
+        **_strip_chunk_only_metadata(_strip_card_metadata(metadata)),
         "is_catalogue_card": True,
         # Store the FULL card text on every card point. When the card exceeds
         # the embedder's input window it is split into segments by the core
@@ -418,6 +418,20 @@ def _strip_card_metadata(meta: Dict) -> Dict:
     return _strip_card_metadata_in_place(dict(meta))
 
 
+def _strip_chunk_only_metadata(meta: Dict) -> Dict:
+    """Return a copy of ``meta`` without the chunk-only keys (caller untouched).
+
+    A catalogue card must never carry source-chunk metadata (``source_chunks``,
+    ``page``, ``page_number``, ``chunk_index``): the first-chunk seed and a
+    legacy donor card can both hold them. ``start_index`` is kept because card
+    segments legitimately carry it as their offset inside the card text.
+    """
+    cleaned = dict(meta)
+    for key in _CHUNK_ONLY_METADATA_KEYS:
+        cleaned.pop(key, None)
+    return cleaned
+
+
 def _point_order(record) -> Tuple[int, int]:
     """Ordering key for a stored chunk: ``start_index`` then ``chunk_index``."""
     meta = (record.payload or {}).get("metadata", {}) or {}
@@ -454,6 +468,12 @@ async def _load_source_chunk_groups(handler, source: str, agent_key: str):
         for record in records or []:
             meta = (record.payload or {}).get("metadata", {}) or {}
             content = (record.payload or {}).get("page_content") or ""
+            # Some stores filter metadata by substring (Neo4j matches the JSON
+            # string), so a chunk whose nested ``source_chunks`` mentions this
+            # source can be returned for another source. Keep only the exact
+            # source so a card never inherits another source's metadata.
+            if meta.get("source") != source:
+                continue
             if _metadata_is_image(meta):
                 continue
             if _is_catalogue_card_record(meta, _record_point_id(record), agent_key):
@@ -504,7 +524,7 @@ def _segment_card(card: str, card_metadata: Dict, embedder) -> list:
         if offset < 0:
             offset = cursor
         segment.metadata = {
-            **segment.metadata,
+            **_strip_chunk_only_metadata(segment.metadata),
             "is_catalogue_card_segment": True,
             "start_index": offset,
         }
@@ -536,11 +556,16 @@ async def _purge_existing_cards(handler, collection, source: str, chat_id, log_p
     for record in records or []:
         payload = record.payload or {}
         meta = payload.get("metadata", {}) or {}
-        if not _is_catalogue_card_record(meta, _record_point_id(record), agent_key):
+        point_id = _record_point_id(record)
+        # A legacy card copied by the embedding phase carries a fresh uuid id
+        # (not the deterministic card id), so identity alone would miss it and
+        # leave the stale card next to the rebuilt one. ``_is_card_like_payload``
+        # also recognises such a card by its content slice, while still keeping
+        # a real source chunk that merely inherited the card flags.
+        if not _is_card_like_payload(payload, point_id, agent_key):
             continue
         if meta.get("chat_id") != chat_id:
             continue
-        point_id = _record_point_id(record)
         if point_id is not None:
             stale_ids.append(point_id)
     if stale_ids:
@@ -868,7 +893,7 @@ class CatalogCardsPhase(IngestionPhase):
         canonical identity the purge and diagnosis paths rely on.
         """
         payload = dict(record.payload or {})
-        metadata = dict(payload.get("metadata") or {})
+        metadata = _strip_chunk_only_metadata(payload.get("metadata") or {})
         metadata["source"] = source.name
         if source.chat_id is not None:
             metadata["chat_id"] = source.chat_id
