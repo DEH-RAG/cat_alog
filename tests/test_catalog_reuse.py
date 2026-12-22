@@ -119,13 +119,17 @@ if __name__ == "__main__":
             return FakePlugin(self._settings)
 
     class FakeCat:
-        def __init__(self, store, settings=None, agent_key="agent", lizard=None):
+        def __init__(
+            self, store, settings=None, agent_key="agent", lizard=None,
+            llm_identity="llm-test",
+        ):
             self.agent_key = agent_key
             self.id = "chat"
             self.vector_memory_handler = store
             self.plugin_manager = FakePluginManager(settings or {})
             self.file_manager = None
             self.lizard = lizard
+            self.llm_identity = llm_identity
 
     class FakeLizard:
         """Fake CheshireCat registry: maps agent ids to their FakeCat."""
@@ -186,7 +190,7 @@ if __name__ == "__main__":
         return FakeEmbedder(20)
 
     async def _fake_llm_identity(cat):
-        return "llm-test"
+        return getattr(cat, "llm_identity", "llm-test")
 
     def _fake_read_chunks(file_manager, agent_id, chat_id, source):
         return ([SimpleNamespace(metadata={"hash": current_hash["value"]})], [])
@@ -222,6 +226,16 @@ if __name__ == "__main__":
         assert await phase.reuse_key(_source("a.pdf"), cat) != key_a, (
             "an embedding key change must change the reuse key"
         )
+
+    async def test_reuse_key_changes_with_llm_identity():
+        phase = cat_alog.CatalogCardsPhase()
+        phase.upstream_reuse_keys = {"parsing_chunking": "p1", "embedding": "e1"}
+        cat_a = FakeCat(FakeStore(), agent_key="agent-a", llm_identity="LLM:model-a")
+        cat_b = FakeCat(FakeStore(), agent_key="agent-a", llm_identity="LLM:model-b")
+        key_a = await phase.reuse_key(_source("a.pdf", agent_id="agent-a"), cat_a)
+        key_b = await phase.reuse_key(_source("a.pdf", agent_id="agent-a"), cat_b)
+        assert key_a is not None and key_b is not None, (key_a, key_b)
+        assert key_a != key_b, "a different agent LLM identity must change the reuse key"
 
     async def test_copy_reuses_card_and_segments_without_rebuild():
         summary_calls.clear()
