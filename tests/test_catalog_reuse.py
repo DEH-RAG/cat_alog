@@ -8,7 +8,11 @@ Covers the content-keyed reuse of the catalogue cards:
   second source gets the card/segment points by copy, with deterministic ids
   and no duplicate points when the embedding phase already copied them;
 - a stale donor card hash raises ``ReuseStale`` and falls through to ``process``;
-- a donor without card points returns ``None`` (the phase processes).
+- a donor without card points returns ``None`` (the phase processes);
+- a donor from another agent is read through that agent's tenant handler,
+  copied with source-derived ids/header/tenant_id, and leaves the donor store
+  untouched; missing lizard/donor cat/handler and donor read errors return
+  ``None`` (the phase processes).
 
 Import-safe per plugin rules: the host imports every ``.py`` under the plugin
 folder, so the ENTIRE body lives inside ``if __name__ == "__main__":`` and
@@ -53,10 +57,11 @@ if __name__ == "__main__":
     class FakeStore:
         """In-memory vector store: metadata filtering, upsert by id, delete by id."""
 
-        def __init__(self, by_collection=None):
+        def __init__(self, by_collection=None, agent_id=None):
             self.by_collection = {
                 name: list(records) for name, records in (by_collection or {}).items()
             }
+            self.agent_id = agent_id
             self.added = []
             self.deleted = []
 
@@ -77,6 +82,9 @@ if __name__ == "__main__":
 
         async def add_points_to_tenant(self, collection_name, points):
             points = list(points)
+            if self.agent_id is not None:
+                for point in points:
+                    point.payload["tenant_id"] = self.agent_id
             self.added.append((collection_name, points))
             store = self.by_collection.setdefault(collection_name, [])
             new_ids = {point.id for point in points}
@@ -111,12 +119,27 @@ if __name__ == "__main__":
             return FakePlugin(self._settings)
 
     class FakeCat:
-        def __init__(self, store, settings=None):
-            self.agent_key = "agent"
+        def __init__(self, store, settings=None, agent_key="agent", lizard=None):
+            self.agent_key = agent_key
             self.id = "chat"
             self.vector_memory_handler = store
             self.plugin_manager = FakePluginManager(settings or {})
             self.file_manager = None
+            self.lizard = lizard
+
+    class FakeLizard:
+        """Fake CheshireCat registry: maps agent ids to their FakeCat."""
+
+        def __init__(self, cats=None, error=None):
+            self.cats = dict(cats or {})
+            self.error = error
+            self.requested = []
+
+        async def get_cheshire_cat(self, agent_id):
+            self.requested.append(agent_id)
+            if self.error is not None:
+                raise self.error
+            return self.cats.get(agent_id)
 
     class FakeEmbedder:
         def __init__(self, max_tokens=20):
@@ -142,8 +165,8 @@ if __name__ == "__main__":
             vector=[0.1],
         )
 
-    def _source(name, chat_id=None):
-        return IngestionSource("agent", chat_id, name)
+    def _source(name, chat_id=None, agent_id="agent"):
+        return IngestionSource(agent_id, chat_id, name)
 
     def _cards(store, source, collection=DEC):
         return [
@@ -253,9 +276,24 @@ if __name__ == "__main__":
                 f"copied segment {index} must use the deterministic card id"
             )
             assert copy_card.vector == donor_card.vector, "the vector must be copied"
-            assert (copy_card.payload or {}).get("page_content") == (
-                (donor_card.payload or {}).get("page_content")
-            ), "the card text must be copied"
+            expected_page_content = (
+                (donor_card.payload or {}).get("page_content") or ""
+            ).replace(
+                "## Source file or URL: donor.pdf",
+                "## Source file or URL: copy.pdf",
+            )
+            assert (copy_card.payload or {}).get("page_content") == expected_page_content, (
+                "the card text must be copied with the source header rewritten"
+            )
+            expected_full_card = (
+                ((donor_card.payload or {}).get("metadata") or {}).get("full_card") or ""
+            ).replace(
+                "## Source file or URL: donor.pdf",
+                "## Source file or URL: copy.pdf",
+            )
+            assert meta.get("full_card") == expected_full_card, (
+                "the full card must be copied with the source header rewritten"
+            )
         assert len(_cards(store, "donor.pdf")) == len(donor_cards), (
             "the donor card must stay untouched"
         )
@@ -381,6 +419,276 @@ if __name__ == "__main__":
             "agent", None, "copy.pdf", 0, start_index=7
         )
         assert legacy_meta["chunk_index"] == 0, "the donor metadata must not be mutated"
+
+    async def test_copy_card_point_rewrites_source_header_and_tenant():
+        donor_card = (
+            "\n# CATALOGUE CARD\n\n"
+            "## Source file or URL: donor.pdf\n\n"
+            "## Initial page\n\n"
+            "abstract body\n\n"
+            "## Summary\n\n"
+            "summary body\n"
+        )
+        legacy_meta = {
+            "source": "donor.pdf",
+            "hash": "H",
+            "tenant_id": "donor-agent",
+            "is_catalogue_card": True,
+            "full_card": donor_card,
+            "start_index": 0,
+        }
+        record = SimpleNamespace(
+            id="donor-id",
+            payload={
+                "id": "donor-id",
+                "tenant_id": "donor-agent",
+                "page_content": donor_card,
+                "metadata": legacy_meta,
+            },
+            vector=[0.5],
+        )
+        point = cat_alog.CatalogCardsPhase._copy_card_point(
+            record, _source("copy.pdf", agent_id="source-agent"), 0
+        )
+        expected_card = donor_card.replace(
+            "## Source file or URL: donor.pdf",
+            "## Source file or URL: copy.pdf",
+        )
+        assert point.payload["tenant_id"] == "source-agent", (
+            "the copied payload must carry the source tenant_id"
+        )
+        assert "tenant_id" not in point.payload["metadata"], (
+            "the donor metadata tenant_id must not survive the copy"
+        )
+        assert point.payload["page_content"] == expected_card, (
+            "the card text header must be rewritten to the source name"
+        )
+        assert point.payload["metadata"]["full_card"] == expected_card, (
+            "the full_card header must be rewritten to the source name"
+        )
+        assert "## Summary\n\nsummary body\n" in point.payload["page_content"], (
+            "the summary body must be preserved"
+        )
+        assert "## Summary\n\nsummary body\n" in point.payload["metadata"]["full_card"], (
+            "the full_card summary body must be preserved"
+        )
+        assert point.id == cat_alog._catalogue_card_point_id(
+            "source-agent", None, "copy.pdf", 0, start_index=0
+        )
+        assert legacy_meta["tenant_id"] == "donor-agent", (
+            "the donor metadata must not be mutated"
+        )
+        assert record.payload["tenant_id"] == "donor-agent", (
+            "the donor payload must not be mutated"
+        )
+
+    async def test_copy_cross_agent_happy_path():
+        summary_calls.clear()
+        current_hash["value"] = "H"
+        donor_store = FakeStore(
+            {DEC: [_chunk_record("donor.pdf", "H")]}, agent_id="donor-agent"
+        )
+        donor_cat = FakeCat(donor_store, agent_key="donor-agent")
+        phase = cat_alog.CatalogCardsPhase()
+        donor_source = _source("donor.pdf", agent_id="donor-agent")
+        assert (await phase.process(donor_source, donor_cat)).status == "done"
+        assert len(summary_calls) == 1, "the donor card must be built once"
+        donor_cards = _cards(donor_store, "donor.pdf")
+        assert len(donor_cards) > 1, "the oversized donor card must be segmented"
+        donor_snapshot = copy_mod.deepcopy([
+            (record.id, record.payload, record.vector)
+            for record in donor_store.by_collection[DEC]
+        ])
+
+        source_store = FakeStore(agent_id="source-agent")
+        lizard = FakeLizard({"donor-agent": donor_cat})
+        source_cat = FakeCat(
+            source_store, agent_key="source-agent", lizard=lizard
+        )
+        copy_source = _source("copy.pdf", agent_id="source-agent")
+        result = await phase.copy(
+            ReuseDonor("donor-agent", None, "donor.pdf"), copy_source, source_cat
+        )
+        assert result is not None and result.status == "done", result
+        assert result.processed == len(donor_cards), result
+        assert len(summary_calls) == 1, "cross-agent copy must not rebuild the card"
+        assert lizard.requested == ["donor-agent"], lizard.requested
+
+        copy_cards = _cards(source_store, "copy.pdf")
+        assert len(copy_cards) == len(donor_cards), "every segment must be copied"
+        donor_sorted = sorted(
+            donor_cards,
+            key=lambda record: (
+                ((record.payload or {}).get("metadata") or {}).get("start_index", 0)
+            ),
+        )
+        copy_sorted = sorted(
+            copy_cards,
+            key=lambda record: (
+                ((record.payload or {}).get("metadata") or {}).get("start_index", 0)
+            ),
+        )
+        for index, (donor_card, copy_card) in enumerate(zip(donor_sorted, copy_sorted)):
+            meta = (copy_card.payload or {}).get("metadata") or {}
+            expected_id = cat_alog._catalogue_card_point_id(
+                "source-agent", None, "copy.pdf", index,
+                start_index=meta.get("start_index"),
+            )
+            assert copy_card.id == expected_id, (
+                f"copied segment {index} must use the source-agent card id"
+            )
+            assert (copy_card.payload or {}).get("tenant_id") == "source-agent", (
+                "the copied card must carry the source tenant_id"
+            )
+            assert "tenant_id" not in meta, (
+                "the copied card metadata must not carry a tenant_id"
+            )
+            assert meta.get("source") == "copy.pdf", (
+                "the copied card must be renamed for the source"
+            )
+            full_card = str(meta.get("full_card") or "")
+            assert "## Source file or URL: copy.pdf" in full_card, full_card
+            assert "## Source file or URL: donor.pdf" not in full_card, full_card
+            assert "## Summary" in full_card and "word0" in full_card, (
+                "the summary body must be preserved"
+            )
+            page_content = str((copy_card.payload or {}).get("page_content") or "")
+            if "## Source file or URL:" in page_content:
+                assert "## Source file or URL: copy.pdf" in page_content, page_content
+                assert "## Source file or URL: donor.pdf" not in page_content, page_content
+            assert copy_card.vector == donor_card.vector, "the vector must be copied"
+
+        donor_after = [
+            (record.id, record.payload, record.vector)
+            for record in donor_store.by_collection[DEC]
+        ]
+        assert donor_after == donor_snapshot, "the donor store must stay untouched"
+        assert all(
+            (record.payload or {}).get("tenant_id") == "donor-agent"
+            for record in donor_cards
+        ), "the donor points must keep their tenant_id"
+        assert all(
+            "## Source file or URL: donor.pdf"
+            in str(((record.payload or {}).get("metadata") or {}).get("full_card") or "")
+            for record in donor_cards
+        ), "the donor card header must stay untouched"
+
+    async def test_copy_cross_agent_missing_lizard_returns_none():
+        current_hash["value"] = "H"
+        source_store = FakeStore(agent_id="source-agent")
+        source_cat = FakeCat(source_store, agent_key="source-agent", lizard=None)
+        phase = cat_alog.CatalogCardsPhase()
+        result = await phase.copy(
+            ReuseDonor("donor-agent", None, "donor.pdf"),
+            _source("copy.pdf", agent_id="source-agent"),
+            source_cat,
+        )
+        assert result is None, "a missing lizard must be a dedup miss"
+        assert source_store.added == [], "a dedup miss must not write source points"
+
+    async def test_copy_cross_agent_missing_donor_cat_returns_none():
+        current_hash["value"] = "H"
+        source_store = FakeStore(agent_id="source-agent")
+        lizard = FakeLizard({})
+        source_cat = FakeCat(source_store, agent_key="source-agent", lizard=lizard)
+        phase = cat_alog.CatalogCardsPhase()
+        result = await phase.copy(
+            ReuseDonor("donor-agent", None, "donor.pdf"),
+            _source("copy.pdf", agent_id="source-agent"),
+            source_cat,
+        )
+        assert result is None, "a missing donor agent must be a dedup miss"
+        assert lizard.requested == ["donor-agent"], lizard.requested
+        assert source_store.added == [], "a dedup miss must not write source points"
+
+    async def test_copy_cross_agent_missing_donor_handler_returns_none():
+        current_hash["value"] = "H"
+        donor_cat = SimpleNamespace(agent_key="donor-agent")
+        lizard = FakeLizard({"donor-agent": donor_cat})
+        source_store = FakeStore(agent_id="source-agent")
+        source_cat = FakeCat(source_store, agent_key="source-agent", lizard=lizard)
+        phase = cat_alog.CatalogCardsPhase()
+        result = await phase.copy(
+            ReuseDonor("donor-agent", None, "donor.pdf"),
+            _source("copy.pdf", agent_id="source-agent"),
+            source_cat,
+        )
+        assert result is None, "a donor without a vector handler must be a dedup miss"
+        assert source_store.added == [], "a dedup miss must not write source points"
+
+    async def test_copy_cross_agent_donor_lookup_error_returns_none():
+        current_hash["value"] = "H"
+        lizard = FakeLizard(error=RuntimeError("agent lookup failed"))
+        source_store = FakeStore(agent_id="source-agent")
+        source_cat = FakeCat(source_store, agent_key="source-agent", lizard=lizard)
+        phase = cat_alog.CatalogCardsPhase()
+        result = await phase.copy(
+            ReuseDonor("donor-agent", None, "donor.pdf"),
+            _source("copy.pdf", agent_id="source-agent"),
+            source_cat,
+        )
+        assert result is None, "a donor lookup failure must be a dedup miss"
+        assert source_store.added == [], "a dedup miss must not write source points"
+
+    async def test_copy_cross_agent_donor_read_error_returns_none():
+        current_hash["value"] = "H"
+
+        class FailingStore:
+            async def get_all_tenant_points(self, *args, **kwargs):
+                raise RuntimeError("incompatible handler")
+
+        donor_cat = FakeCat(FailingStore(), agent_key="donor-agent")
+        lizard = FakeLizard({"donor-agent": donor_cat})
+        source_store = FakeStore(agent_id="source-agent")
+        source_cat = FakeCat(source_store, agent_key="source-agent", lizard=lizard)
+        phase = cat_alog.CatalogCardsPhase()
+        result = await phase.copy(
+            ReuseDonor("donor-agent", None, "donor.pdf"),
+            _source("copy.pdf", agent_id="source-agent"),
+            source_cat,
+        )
+        assert result is None, "a donor handler read error must be a dedup miss"
+        assert source_store.added == [], "a dedup miss must not write source points"
+
+    async def test_copy_cross_agent_stale_hash_raises():
+        summary_calls.clear()
+        current_hash["value"] = "H"
+        donor_store = FakeStore(
+            {DEC: [_chunk_record("donor.pdf", "H")]}, agent_id="donor-agent"
+        )
+        donor_cat = FakeCat(donor_store, agent_key="donor-agent")
+        phase = cat_alog.CatalogCardsPhase()
+        donor_source = _source("donor.pdf", agent_id="donor-agent")
+        assert (await phase.process(donor_source, donor_cat)).status == "done"
+        donor_cards = _cards(donor_store, "donor.pdf")
+        donor_snapshot = copy_mod.deepcopy([
+            (record.id, record.payload, record.vector)
+            for record in donor_store.by_collection[DEC]
+        ])
+
+        current_hash["value"] = "OTHER"
+        source_store = FakeStore(agent_id="source-agent")
+        lizard = FakeLizard({"donor-agent": donor_cat})
+        source_cat = FakeCat(source_store, agent_key="source-agent", lizard=lizard)
+        try:
+            await phase.copy(
+                ReuseDonor("donor-agent", None, "donor.pdf"),
+                _source("copy.pdf", agent_id="source-agent"),
+                source_cat,
+            )
+            raise AssertionError("a stale cross-agent donor card must raise ReuseStale")
+        except ReuseStale:
+            pass
+        assert _cards(source_store, "copy.pdf") == [], (
+            "a stale donor must not write any source card point"
+        )
+        assert source_store.added == [], "a stale donor must not write source points"
+        donor_after = [
+            (record.id, record.payload, record.vector)
+            for record in donor_store.by_collection[DEC]
+        ]
+        assert donor_after == donor_snapshot, "the donor store must stay untouched"
+        assert len(donor_cards) > 1
 
     async def test_built_and_copied_cards_have_no_stale_metadata_finding():
         summary_calls.clear()
@@ -550,6 +858,155 @@ if __name__ == "__main__":
         assert _cards(store, "copy.pdf")
         return 0
 
+    async def show_cross_agent_happy():
+        summary_calls.clear()
+        current_hash["value"] = "H"
+        donor_store = FakeStore(
+            {DEC: [_chunk_record("donor.pdf", "H")]}, agent_id="donor-agent"
+        )
+        donor_cat = FakeCat(donor_store, agent_key="donor-agent")
+        phase = cat_alog.CatalogCardsPhase()
+        donor_source = _source("donor.pdf", agent_id="donor-agent")
+        await phase.process(donor_source, donor_cat)
+        donor_cards = _cards(donor_store, "donor.pdf")
+        donor_snapshot = copy_mod.deepcopy([
+            (record.id, record.payload, record.vector)
+            for record in donor_store.by_collection[DEC]
+        ])
+
+        source_store = FakeStore(agent_id="source-agent")
+        lizard = FakeLizard({"donor-agent": donor_cat})
+        source_cat = FakeCat(source_store, agent_key="source-agent", lizard=lizard)
+        copy_source = _source("copy.pdf", agent_id="source-agent")
+        result = await phase.copy(
+            ReuseDonor("donor-agent", None, "donor.pdf"), copy_source, source_cat
+        )
+        copy_cards = _cards(source_store, "copy.pdf")
+        print("donor agent:", donor_cat.agent_key)
+        print("source agent:", source_cat.agent_key)
+        print("donor card segments:", len(donor_cards))
+        print("summary builds:", len(summary_calls))
+        print("copy result:", result)
+        print("copy card segments:", len(copy_cards))
+        print("copy card ids:", sorted(record.id for record in copy_cards))
+        print("copy card tenant_ids:", sorted({
+            (record.payload or {}).get("tenant_id") for record in copy_cards
+        }))
+        print("copy card headers:", sorted({
+            line
+            for record in copy_cards
+            for line in str(
+                ((record.payload or {}).get("metadata") or {}).get("full_card") or ""
+            ).splitlines()
+            if line.startswith("## Source file or URL:")
+        }))
+        assert result is not None and result.status == "done"
+        assert len(summary_calls) == 1
+        assert len(copy_cards) == len(donor_cards)
+        assert all(
+            (record.payload or {}).get("tenant_id") == "source-agent"
+            for record in copy_cards
+        )
+        assert all(
+            "## Source file or URL: copy.pdf"
+            in str(((record.payload or {}).get("metadata") or {}).get("full_card") or "")
+            for record in copy_cards
+        )
+        assert all(
+            "## Source file or URL: donor.pdf"
+            not in str(((record.payload or {}).get("metadata") or {}).get("full_card") or "")
+            for record in copy_cards
+        )
+        donor_after = [
+            (record.id, record.payload, record.vector)
+            for record in donor_store.by_collection[DEC]
+        ]
+        assert donor_after == donor_snapshot
+        return 0
+
+    async def show_cross_agent_failure():
+        summary_calls.clear()
+        current_hash["value"] = "H"
+        phase = cat_alog.CatalogCardsPhase()
+        donor_store = FakeStore(
+            {DEC: [_chunk_record("donor.pdf", "H")]}, agent_id="donor-agent"
+        )
+        donor_cat = FakeCat(donor_store, agent_key="donor-agent")
+        await phase.process(_source("donor.pdf", agent_id="donor-agent"), donor_cat)
+        donor_cards = _cards(donor_store, "donor.pdf")
+        donor_snapshot = copy_mod.deepcopy([
+            (record.id, record.payload, record.vector)
+            for record in donor_store.by_collection[DEC]
+        ])
+
+        source_store = FakeStore(agent_id="source-agent")
+        source_cat = FakeCat(source_store, agent_key="source-agent", lizard=None)
+        result = await phase.copy(
+            ReuseDonor("donor-agent", None, "donor.pdf"),
+            _source("copy.pdf", agent_id="source-agent"),
+            source_cat,
+        )
+        print("missing lizard result:", result)
+        assert result is None
+
+        lizard = FakeLizard({})
+        source_cat = FakeCat(source_store, agent_key="source-agent", lizard=lizard)
+        result = await phase.copy(
+            ReuseDonor("donor-agent", None, "donor.pdf"),
+            _source("copy.pdf", agent_id="source-agent"),
+            source_cat,
+        )
+        print("missing donor cat result:", result)
+        assert result is None
+
+        lizard = FakeLizard({"donor-agent": SimpleNamespace(agent_key="donor-agent")})
+        source_cat = FakeCat(source_store, agent_key="source-agent", lizard=lizard)
+        result = await phase.copy(
+            ReuseDonor("donor-agent", None, "donor.pdf"),
+            _source("copy.pdf", agent_id="source-agent"),
+            source_cat,
+        )
+        print("missing donor handler result:", result)
+        assert result is None
+
+        class FailingStore:
+            async def get_all_tenant_points(self, *args, **kwargs):
+                raise RuntimeError("incompatible handler")
+
+        lizard = FakeLizard({
+            "donor-agent": FakeCat(FailingStore(), agent_key="donor-agent")
+        })
+        source_cat = FakeCat(source_store, agent_key="source-agent", lizard=lizard)
+        result = await phase.copy(
+            ReuseDonor("donor-agent", None, "donor.pdf"),
+            _source("copy.pdf", agent_id="source-agent"),
+            source_cat,
+        )
+        print("incompatible handler result:", result)
+        assert result is None
+
+        current_hash["value"] = "OTHER"
+        lizard = FakeLizard({"donor-agent": donor_cat})
+        source_cat = FakeCat(source_store, agent_key="source-agent", lizard=lizard)
+        try:
+            await phase.copy(
+                ReuseDonor("donor-agent", None, "donor.pdf"),
+                _source("copy.pdf", agent_id="source-agent"),
+                source_cat,
+            )
+            raise AssertionError("expected ReuseStale")
+        except ReuseStale as exc:
+            print("ReuseStale:", exc)
+        assert _cards(source_store, "copy.pdf") == []
+        donor_after = [
+            (record.id, record.payload, record.vector)
+            for record in donor_store.by_collection[DEC]
+        ]
+        assert donor_after == donor_snapshot
+        print("donor card segments:", len(donor_cards))
+        print("summary builds:", len(summary_calls))
+        return 0
+
     original_summary = cat_alog._run_summary_agent
     original_embedder = cat_alog._resolve_embedder
     original_llm_identity = cat_alog._agent_llm_identity
@@ -565,6 +1022,10 @@ if __name__ == "__main__":
                 sys.exit(asyncio.run(show_happy()))
             if case == "failure":
                 sys.exit(asyncio.run(show_failure()))
+            if case == "cross-agent-happy":
+                sys.exit(asyncio.run(show_cross_agent_happy()))
+            if case == "cross-agent-failure":
+                sys.exit(asyncio.run(show_cross_agent_failure()))
             raise SystemExit(f"unknown case: {case}")
         sys.exit(1 if asyncio.run(run_all()) else 0)
     finally:

@@ -93,6 +93,25 @@ async def _run_summary_agent(cat, prompt: str) -> str:
     return summary_agent_output.output
 
 
+_CARD_SOURCE_HEADER = "## Source file or URL:"
+
+
+def _rewrite_card_source_header(text: str, source: str) -> str:
+    """Rewrite the catalogue card's source header to ``source``.
+
+    Only the first header line is replaced; the initial page and summary body
+    are preserved verbatim. Text without a header is returned unchanged.
+    """
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.startswith(_CARD_SOURCE_HEADER):
+            stripped = line.rstrip("\r\n")
+            ending = line[len(stripped):]
+            lines[index] = f"{_CARD_SOURCE_HEADER} {source}{ending}"
+            break
+    return "".join(lines)
+
+
 def _build_catalogue_card(source: str, metadata: Dict, abstract: str, summary: str) -> Tuple[str, Dict]:
     """Build the catalogue card text + metadata.
 
@@ -890,11 +909,14 @@ class CatalogCardsPhase(IngestionPhase):
 
         The id is the deterministic card id of the new source (derived from its
         ``start_index`` when the card is segmented), so a copied card keeps the
-        canonical identity the purge and diagnosis paths rely on.
+        canonical identity the purge and diagnosis paths rely on. The payload
+        carries the source tenant explicitly and the card's source header is
+        rewritten to the source name while the summary body is preserved.
         """
         payload = dict(record.payload or {})
         metadata = _strip_chunk_only_metadata(payload.get("metadata") or {})
         metadata["source"] = source.name
+        metadata.pop("tenant_id", None)
         if source.chat_id is not None:
             metadata["chat_id"] = source.chat_id
         else:
@@ -906,32 +928,70 @@ class CatalogCardsPhase(IngestionPhase):
             source.agent_id, source.chat_id, source.name, index, start_index=start_index,
         )
         payload["id"] = card_id
+        payload["tenant_id"] = source.agent_id
+        page_content = payload.get("page_content")
+        if isinstance(page_content, str):
+            payload["page_content"] = _rewrite_card_source_header(page_content, source.name)
+        full_card = metadata.get("full_card")
+        if isinstance(full_card, str):
+            metadata["full_card"] = _rewrite_card_source_header(full_card, source.name)
         payload["metadata"] = metadata
         vector = getattr(record, "vector", None)
         if vector is None and hasattr(record, "model_dump"):
             vector = record.model_dump().get("vector")
         return PointStruct(id=card_id, payload=payload, vector=vector)
 
+    async def _donor_vector_handler(self, donor: ReuseDonor, source: IngestionSource, cat):
+        """The vector handler that can read the donor's tenant: the source's own or the donor agent's.
+
+        The reuse key already folds the catalogue settings, the agent LLM
+        identity and the upstream parsing/embedding keys, so an aligned donor's
+        card is exactly the card the source would build. When the donor belongs
+        to another agent, its points are read through that agent's
+        tenant-scoped handler (the current agent's handler filters by its own
+        ``tenant_id``).
+        """
+        if donor.agent_id == source.agent_id:
+            return cat.vector_memory_handler
+        lizard = getattr(cat, "lizard", None)
+        if lizard is None:
+            return None
+        try:
+            donor_cat = await lizard.get_cheshire_cat(donor.agent_id)
+        except Exception as e:  # noqa: BLE001 - a missing donor agent is a dedup miss, never a failure of the phase
+            log.warning(
+                f"cat_alog: cannot load the catalogue-card donor agent "
+                f"'{donor.agent_id}' for '{source.name}': {e}"
+            )
+            return None
+        if donor_cat is None:
+            return None
+        return getattr(donor_cat, "vector_memory_handler", None)
+
     async def copy(self, donor: ReuseDonor, source: IngestionSource, cat) -> Optional[PhaseResult]:
         """Copy the donor's catalogue card (and its segments) for ``source``.
 
         The donor card's content hash must match the source's stored chunks
         hash; otherwise ``ReuseStale`` is raised so the engine drops the donor
-        and runs the phase. Card points already copied by the embedding phase
-        (fresh uuid ids) are replaced by the deterministic-id copies, never
-        duplicated. Returns None when the donor has no card points.
+        and runs the phase. A donor from another agent is read through that
+        agent's tenant-scoped vector handler; the source's own handler is used
+        for every source read/write/delete. Card points already copied by the
+        embedding phase (fresh uuid ids) are replaced by the deterministic-id
+        copies, never duplicated. Returns None when the donor has no card
+        points or its tenant handler cannot be resolved.
         """
-        if donor.agent_id != source.agent_id:
-            return None
         source_hash = await self._source_content_hash(source, cat)
         if source_hash is None:
             return None
         handler = cat.vector_memory_handler
+        donor_handler = await self._donor_vector_handler(donor, source, cat)
+        if donor_handler is None:
+            return None
         donor_collection = str(
             VectorMemoryType.DECLARATIVE if donor.chat_id is None else VectorMemoryType.EPISODIC
         )
         try:
-            records, _ = await handler.get_all_tenant_points(
+            records, _ = await donor_handler.get_all_tenant_points(
                 donor_collection,
                 metadata={"source": donor.name, "is_catalogue_card": True},
                 with_vectors=True,
