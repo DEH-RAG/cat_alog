@@ -192,7 +192,7 @@ if __name__ == "__main__":
     async def _fake_llm_identity(cat):
         return getattr(cat, "llm_identity", "llm-test")
 
-    def _fake_read_chunks(file_manager, agent_id, chat_id, source):
+    def _fake_read_chunks_payload(file_manager, agent_id, chat_id, source):
         return ([SimpleNamespace(metadata={"hash": current_hash["value"]})], [])
 
     async def test_reuse_key_excludes_source_name_and_tracks_inputs():
@@ -802,6 +802,130 @@ if __name__ == "__main__":
         assert diagnosis.status == "findings", diagnosis
         assert "catalog.stale_metadata" in [f.code for f in diagnosis.findings], diagnosis
 
+    class PagingSpyStore:
+        """In-memory vector store whose reads honor limit/offset and record every call."""
+
+        def __init__(self, by_collection=None, agent_id=None, page_size=2):
+            self.by_collection = {
+                name: list(records) for name, records in (by_collection or {}).items()
+            }
+            self.agent_id = agent_id
+            self.page_size = page_size
+            self.calls = []
+            self.added = []
+            self.deleted = []
+
+        async def get_all_tenant_points(
+            self, collection_name, metadata=None, limit=None, offset=None,
+            with_vectors=True,
+        ):
+            self.calls.append({
+                "collection": collection_name,
+                "limit": limit,
+                "offset": offset,
+                "metadata": dict(metadata or {}),
+                "with_vectors": with_vectors,
+            })
+            records = self.by_collection.get(collection_name, [])
+            if metadata:
+                records = [
+                    record for record in records
+                    if all(
+                        ((record.payload or {}).get("metadata", {}) or {}).get(key) == value
+                        for key, value in metadata.items()
+                    )
+                ]
+            if limit is None:
+                return list(records), None
+            start = int(offset or 0)
+            page_limit = min(int(limit), self.page_size)
+            page = records[start:start + page_limit]
+            next_offset = (
+                start + len(page) if start + len(page) < len(records) else None
+            )
+            return page, next_offset
+
+        async def add_points_to_tenant(self, collection_name, points):
+            points = list(points)
+            if self.agent_id is not None:
+                for point in points:
+                    point.payload["tenant_id"] = self.agent_id
+            self.added.append((collection_name, points))
+            store = self.by_collection.setdefault(collection_name, [])
+            new_ids = {point.id for point in points}
+            store[:] = [
+                record for record in store if getattr(record, "id", None) not in new_ids
+            ]
+            for point in points:
+                store.append(
+                    SimpleNamespace(id=point.id, payload=point.payload, vector=point.vector)
+                )
+
+        async def delete_tenant_points_by_ids(self, collection_name, points_ids):
+            ids = set(points_ids)
+            self.deleted.append((collection_name, ids))
+            store = self.by_collection.get(collection_name, [])
+            self.by_collection[collection_name] = [
+                record for record in store if getattr(record, "id", None) not in ids
+            ]
+
+    async def test_source_content_hash_uses_read_chunks_payload_not_read_chunks():
+        calls = {"payload": 0, "full": 0}
+
+        def _payload(file_manager, agent_id, chat_id, source):
+            calls["payload"] += 1
+            return ([SimpleNamespace(metadata={"hash": "H"})], [])
+
+        def _full(file_manager, agent_id, chat_id, source):
+            calls["full"] += 1
+            raise AssertionError("read_chunks must not be called (loads image bytes)")
+
+        original_payload = cat_alog.chunks.read_chunks_payload
+        original_full = cat_alog.chunks.read_chunks
+        cat_alog.chunks.read_chunks_payload = _payload
+        cat_alog.chunks.read_chunks = _full
+        try:
+            cat = FakeCat(FakeStore())
+            phase = cat_alog.CatalogCardsPhase()
+            content_hash = await phase._source_content_hash(_source("hash.pdf"), cat)
+        finally:
+            cat_alog.chunks.read_chunks_payload = original_payload
+            cat_alog.chunks.read_chunks = original_full
+        assert content_hash == "H", content_hash
+        assert calls == {"payload": 1, "full": 0}, calls
+
+    async def test_copy_pages_donor_card_points_with_bounded_limit():
+        summary_calls.clear()
+        current_hash["value"] = "H"
+        store = PagingSpyStore({DEC: [_chunk_record("donor.pdf", "H")]})
+        cat = FakeCat(store)
+        phase = cat_alog.CatalogCardsPhase()
+        donor = _source("donor.pdf")
+        assert (await phase.process(donor, cat)).status == "done"
+        donor_cards = _cards(store, "donor.pdf")
+        assert len(donor_cards) > 2, len(donor_cards)
+        store.calls.clear()
+
+        copy_source = _source("copy.pdf")
+        result = await phase.copy(
+            ReuseDonor("agent", None, "donor.pdf"), copy_source, cat
+        )
+        assert result is not None and result.status == "done", result
+        copy_cards = _cards(store, "copy.pdf")
+        assert len(copy_cards) == len(donor_cards), (len(copy_cards), len(donor_cards))
+        assert store.calls, "expected paged reads"
+        for call in store.calls:
+            assert call["limit"] is not None, call
+            assert call["limit"] <= cat_alog._CHUNK_PAGE_SIZE, call
+        donor_calls = [
+            call for call in store.calls
+            if call["metadata"].get("source") == "donor.pdf"
+        ]
+        donor_offsets = [call["offset"] for call in donor_calls]
+        assert donor_offsets[0] is None and any(
+            offset is not None for offset in donor_offsets
+        ), ("donor card points must be read across pages", donor_offsets)
+
     TESTS = [
         value for key, value in dict(globals()).items()
         if key.startswith("test_") and asyncio.iscoroutinefunction(value)
@@ -1024,11 +1148,11 @@ if __name__ == "__main__":
     original_summary = cat_alog._run_summary_agent
     original_embedder = cat_alog._resolve_embedder
     original_llm_identity = cat_alog._agent_llm_identity
-    original_read_chunks = cat_alog.chunks.read_chunks
+    original_read_chunks_payload = cat_alog.chunks.read_chunks_payload
     cat_alog._run_summary_agent = _fake_summary
     cat_alog._resolve_embedder = _fake_embedder
     cat_alog._agent_llm_identity = _fake_llm_identity
-    cat_alog.chunks.read_chunks = _fake_read_chunks
+    cat_alog.chunks.read_chunks_payload = _fake_read_chunks_payload
     try:
         if "--case" in sys.argv:
             case = sys.argv[sys.argv.index("--case") + 1]
@@ -1046,4 +1170,4 @@ if __name__ == "__main__":
         cat_alog._run_summary_agent = original_summary
         cat_alog._resolve_embedder = original_embedder
         cat_alog._agent_llm_identity = original_llm_identity
-        cat_alog.chunks.read_chunks = original_read_chunks
+        cat_alog.chunks.read_chunks_payload = original_read_chunks_payload

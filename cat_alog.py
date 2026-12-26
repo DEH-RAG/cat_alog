@@ -254,6 +254,22 @@ def _decode_source(data: "Optional[bytes]") -> "Optional[str]":
         return None
 
 
+def _decode_source_prefix(data: "Optional[bytes]", max_chars: int) -> "Optional[str]":
+    """Decode only a bounded UTF-8 prefix of ``data`` (best-effort preview).
+
+    UTF-8 characters are at most 4 bytes, so decoding ``4 * max_chars`` bytes
+    yields at least ``max_chars`` characters; slicing to ``max_chars`` gives
+    the same prefix as decoding the whole file, without materializing it.
+    """
+    if data is None:
+        return None
+    limit = max(0, max_chars)
+    try:
+        return data[: 4 * limit].decode("utf-8", errors="replace")[:limit]
+    except Exception:  # noqa: BLE001 - a preview is best-effort
+        return None
+
+
 #: Above this share of U+FFFD the "text" is a binary container decoded as UTF-8
 #: (PDF/Office/archive streams), never prose. Mirrors GraphRAG's extractor.
 _BINARY_REPLACEMENT_RATIO = 0.10
@@ -451,6 +467,10 @@ def _strip_chunk_only_metadata(meta: Dict) -> Dict:
     return cleaned
 
 
+#: Page size for the paged chunk/card reads (bounded memory per page).
+_CHUNK_PAGE_SIZE = 500
+
+
 def _point_order(record) -> Tuple[int, int]:
     """Ordering key for a stored chunk: ``start_index`` then ``chunk_index``."""
     meta = (record.payload or {}).get("metadata", {}) or {}
@@ -459,6 +479,75 @@ def _point_order(record) -> Tuple[int, int]:
         if isinstance(value, (int, float)):
             return int(value), 0
     return 1, 0
+
+
+async def _iter_tenant_point_pages(handler, collection, metadata, with_vectors=False):
+    """Yield pages of tenant points for ``metadata`` until ``next_offset is None``.
+
+    The handler's ``limit``/``offset`` contract is used as-is: every call asks
+    for at most ``_CHUNK_PAGE_SIZE`` points and the loop stops ONLY when the
+    handler returns ``next_offset is None`` (never inferred from a short page),
+    so handlers/fakes that return every record with ``None`` keep working.
+    """
+    offset = None
+    while True:
+        page, next_offset = await handler.get_all_tenant_points(
+            collection,
+            limit=_CHUNK_PAGE_SIZE,
+            offset=offset,
+            metadata=metadata,
+            with_vectors=with_vectors,
+        )
+        yield page or []
+        if next_offset is None:
+            break
+        offset = next_offset
+
+
+async def _collect_tenant_points(handler, collection, metadata, with_vectors=False):
+    """All tenant points for ``metadata``, read in ``_CHUNK_PAGE_SIZE`` pages."""
+    records = []
+    async for page in _iter_tenant_point_pages(
+        handler, collection, metadata, with_vectors=with_vectors
+    ):
+        records.extend(page)
+    return records
+
+
+def _eligible_source_chunk(record, source: str, agent_key: str):
+    """Return ``(meta, content)`` for a source chunk, or ``None`` when excluded.
+
+    Applies the exact filters shared by the paged loaders: exact source,
+    non-image, not a catalogue card by identity, non-empty content and not
+    binary-looking text; stale card metadata is stripped in place.
+    """
+    payload = record.payload or {}
+    meta = payload.get("metadata", {}) or {}
+    content = payload.get("page_content") or ""
+    # Some stores filter metadata by substring (Neo4j matches the JSON
+    # string), so a chunk whose nested ``source_chunks`` mentions this
+    # source can be returned for another source. Keep only the exact
+    # source so a card never inherits another source's metadata.
+    if meta.get("source") != source:
+        return None
+    if _metadata_is_image(meta):
+        return None
+    if _is_catalogue_card_record(meta, _record_point_id(record), agent_key):
+        return None
+    if not content.strip():
+        return None
+    if _looks_binary_text(content):
+        # A binary container decoded as text (legacy/broken parser):
+        # its bytes must never be summarized or embedded in a card.
+        return None
+    if meta.get("is_catalogue_card"):
+        # Stale card metadata on an actual source chunk (a legacy
+        # card-write leak): strip it IN PLACE so this record's own
+        # metadata dict — the card seed and any consumer still holding
+        # the record — no longer carries the card flags. The chunk keeps
+        # its real identity and participates in every later run.
+        _strip_card_metadata_in_place(meta)
+    return meta, content
 
 
 async def _load_source_chunk_groups(handler, source: str, agent_key: str):
@@ -474,47 +563,119 @@ async def _load_source_chunk_groups(handler, source: str, agent_key: str):
     group. Catalogue cards are excluded by IDENTITY (see
     :func:`_is_catalogue_card_record`: only a point at the deterministic card
     id is a card, the flag alone is not authoritative), and derived image
-    points are excluded because they are not source text. Returns a list of
+    points are excluded because they are not source text. Reads are paged with
+    ``_CHUNK_PAGE_SIZE`` until ``next_offset is None``. Returns a list of
     ``(collection, chat_id, points)`` sorted by ``start_index`` then
     ``chunk_index``.
     """
     groups = []
     for collection in (str(VectorMemoryType.DECLARATIVE), str(VectorMemoryType.EPISODIC)):
-        records, _ = await handler.get_all_tenant_points(
-            collection, metadata={"source": source}, with_vectors=False,
-        )
         by_chat: Dict[Optional[str], list] = {}
-        for record in records or []:
-            meta = (record.payload or {}).get("metadata", {}) or {}
-            content = (record.payload or {}).get("page_content") or ""
-            # Some stores filter metadata by substring (Neo4j matches the JSON
-            # string), so a chunk whose nested ``source_chunks`` mentions this
-            # source can be returned for another source. Keep only the exact
-            # source so a card never inherits another source's metadata.
-            if meta.get("source") != source:
-                continue
-            if _metadata_is_image(meta):
-                continue
-            if _is_catalogue_card_record(meta, _record_point_id(record), agent_key):
-                continue
-            if not content.strip():
-                continue
-            if _looks_binary_text(content):
-                # A binary container decoded as text (legacy/broken parser):
-                # its bytes must never be summarized or embedded in a card.
-                continue
-            if meta.get("is_catalogue_card"):
-                # Stale card metadata on an actual source chunk (a legacy
-                # card-write leak): strip it IN PLACE so this record's own
-                # metadata dict — the card seed and any consumer still holding
-                # the record — no longer carries the card flags. The chunk keeps
-                # its real identity and participates in every later run.
-                _strip_card_metadata_in_place(meta)
-            by_chat.setdefault(meta.get("chat_id"), []).append(record)
+        async for page in _iter_tenant_point_pages(
+            handler, collection, {"source": source}, with_vectors=False
+        ):
+            for record in page:
+                eligible = _eligible_source_chunk(record, source, agent_key)
+                if eligible is None:
+                    continue
+                meta, _content = eligible
+                by_chat.setdefault(meta.get("chat_id"), []).append(record)
         for chat_id in sorted(by_chat, key=lambda value: (value is not None, str(value))):
             groups.append(
                 (collection, chat_id, sorted(by_chat[chat_id], key=_point_order))
             )
+    return groups
+
+
+async def _load_source_chunk_prefix(
+    handler, source: str, agent_key: str, max_chars: int
+):
+    """The bounded prefix of ``source``'s stored chunks, grouped by (collection, chat_id).
+
+    Two-pass paged loader: pass 1 pages each collection and keeps only the
+    ordering key, point id and content length of each eligible chunk (the page
+    content is released with the page); it sorts each group with the existing
+    ``_point_order`` rules and stable arrival tie-break and selects the ordered
+    ids until the joined length exceeds ``max_chars`` (the crossing chunk is
+    included, then selection stops). Pass 2 pages the collections again and
+    collects ``page_content`` only for the selected ids, stopping once all of
+    them were found. Returns ``(collection, chat_id, prefix_points,
+    first_metadata)`` groups; ``prefix_points`` are lightweight points in
+    selected order and ``first_metadata`` is a copy of the first ordered
+    point's metadata (after stale card metadata stripping), as before.
+    """
+    groups = []
+    for collection in (str(VectorMemoryType.DECLARATIVE), str(VectorMemoryType.EPISODIC)):
+        # chat_id -> [(order_key, sequence_index, point_id, content_len)]
+        by_chat: Dict[Optional[str], list] = {}
+        # chat_id -> (order_key, sequence_index, metadata dict reference)
+        first_by_chat: Dict[Optional[str], tuple] = {}
+        sequence = 0
+        async for page in _iter_tenant_point_pages(
+            handler, collection, {"source": source}, with_vectors=False
+        ):
+            for record in page:
+                eligible = _eligible_source_chunk(record, source, agent_key)
+                if eligible is None:
+                    continue
+                meta, content = eligible
+                chat_id = meta.get("chat_id")
+                order_key = _point_order(record)
+                point_id = _record_point_id(record)
+                by_chat.setdefault(chat_id, []).append(
+                    (order_key, sequence, point_id, len(content))
+                )
+                best = first_by_chat.get(chat_id)
+                if best is None or (order_key, sequence) < (best[0], best[1]):
+                    first_by_chat[chat_id] = (order_key, sequence, meta)
+                sequence += 1
+        for chat_id in sorted(by_chat, key=lambda value: (value is not None, str(value))):
+            entries = sorted(by_chat[chat_id], key=lambda item: (item[0], item[1]))
+            selected = []
+            joined_len = 0
+            for _order_key, seq, point_id, content_len in entries:
+                if selected:
+                    joined_len += 2  # "\n\n" separator
+                joined_len += content_len
+                selected.append((point_id, seq))
+                if joined_len > max_chars:
+                    break
+            selected_keys = {
+                point_id if point_id is not None else ("seq", seq)
+                for point_id, seq in selected
+            }
+            contents: Dict[Any, str] = {}
+            remaining = set(selected_keys)
+            if remaining:
+                sequence2 = 0
+                async for page in _iter_tenant_point_pages(
+                    handler, collection, {"source": source}, with_vectors=False
+                ):
+                    for record in page:
+                        eligible = _eligible_source_chunk(record, source, agent_key)
+                        if eligible is None:
+                            continue
+                        _meta, content = eligible
+                        point_id = _record_point_id(record)
+                        key = point_id if point_id is not None else ("seq", sequence2)
+                        sequence2 += 1
+                        if key in remaining:
+                            contents[key] = content
+                            remaining.discard(key)
+                    if not remaining:
+                        break
+            prefix_points = []
+            for point_id, seq in selected:
+                key = point_id if point_id is not None else ("seq", seq)
+                prefix_points.append(
+                    PointStruct(
+                        id=point_id,
+                        payload={"page_content": contents.get(key, "")},
+                        vector=[],
+                    )
+                )
+            first_metadata = dict(first_by_chat[chat_id][2])
+            groups.append((collection, chat_id, prefix_points, first_metadata))
     return groups
 
 
@@ -566,9 +727,10 @@ async def _purge_existing_cards(handler, collection, source: str, chat_id, log_p
     agent-scoped ``None`` group) are never touched. The tenant is enforced by
     the handler itself.
     """
-    records, _ = await handler.get_all_tenant_points(
+    records = await _collect_tenant_points(
+        handler,
         collection,
-        metadata={"source": source, "is_catalogue_card": True},
+        {"source": source, "is_catalogue_card": True},
         with_vectors=False,
     )
     stale_ids = []
@@ -660,9 +822,10 @@ async def _delete_source_catalogue_cards(cat, source: str) -> int:
         str(VectorMemoryType.DECLARATIVE),
         str(VectorMemoryType.EPISODIC),
     ):
-        records, _ = await handler.get_all_tenant_points(
+        records = await _collect_tenant_points(
+            handler,
             collection,
-            metadata={"source": source, "is_catalogue_card": True},
+            {"source": source, "is_catalogue_card": True},
             with_vectors=False,
         )
         stale_ids = []
@@ -691,8 +854,13 @@ async def _run_catalog_cards_phase(source: str, cat) -> PhaseResult:
     # The chunks live in DECLARATIVE (agent KB) or EPISODIC (chat-scoped) and the
     # SAME source name can exist in several chats. Grouping by (collection,
     # chat_id) keeps each conversation's text isolated: every group becomes its
-    # own card, in the SAME collection, with its own chat_id.
-    groups = await _load_source_chunk_groups(handler, source, cat.agent_key)
+    # own card, in the SAME collection, with its own chat_id. The loader reads
+    # the chunks in bounded pages and keeps only the prefix up to
+    # max_document_chars (plus the crossing chunk), so a huge source never
+    # loads every chunk text into memory.
+    groups = await _load_source_chunk_prefix(
+        handler, source, cat.agent_key, max_document_chars
+    )
     if not groups:
         return PhaseResult(
             status="not_ready",
@@ -703,17 +871,22 @@ async def _run_catalog_cards_phase(source: str, cat) -> PhaseResult:
     embedder = await _resolve_embedder(cat)
     total_chunks = 0
     produced = 0
+    source_bytes_cache: Dict[Tuple[str, Optional[str]], Optional[bytes]] = {}
 
-    for collection, chat_id, points in groups:
-        chunks: List[str] = [
-            (rec.payload or {}).get("page_content", "") or "" for rec in points
-        ]
-        chunks = [content for content in chunks if content.strip()]
-        total_chunks += len(chunks)
+    for collection, chat_id, prefix_points, first_metadata in groups:
+        full_text = ""
+        for point in prefix_points:
+            content = (point.payload or {}).get("page_content", "") or ""
+            if not content.strip():
+                continue
+            total_chunks += 1
+            if full_text:
+                full_text += "\n\n"
+            full_text += content
+        if len(full_text) > max_document_chars:
+            full_text = full_text[:max_document_chars] + " [truncated] "
 
-        first_metadata: Dict = dict(
-            (points[0].payload or {}).get("metadata", {}) or {}
-        )
+        first_metadata = dict(first_metadata)
         # EPISODIC scope is carried by the chunk metadata; without it the card
         # cannot be chat-scoped (log and keep going: the chunks still exist).
         if collection == str(VectorMemoryType.EPISODIC) and not chat_id:
@@ -726,10 +899,6 @@ async def _run_catalog_cards_phase(source: str, cat) -> PhaseResult:
         else:
             first_metadata.pop("chat_id", None)
 
-        full_text = "\n\n".join(chunks)
-        if len(full_text) > max_document_chars:
-            full_text = full_text[:max_document_chars] + " [truncated] "
-
         # Initial page. For a TEXTUAL source the raw persisted bytes (uploaded
         # file / host URL copy) are themselves readable text: keep the
         # historical raw-bytes preview, truncated to max_document_chars. For a
@@ -741,7 +910,14 @@ async def _run_catalog_cards_phase(source: str, cat) -> PhaseResult:
         # persisted copy, the parsed text is the best-effort fallback.
         abstract = None
         if _is_textual_source(source):
-            source_text = _decode_source(await _read_source_bytes(cat, source, chat_id))
+            cache_key = (collection, chat_id)
+            if cache_key not in source_bytes_cache:
+                source_bytes_cache[cache_key] = await _read_source_bytes(
+                    cat, source, chat_id
+                )
+            source_text = _decode_source_prefix(
+                source_bytes_cache[cache_key], max_document_chars
+            )
             if (
                 source_text is not None
                 and source_text.strip()
@@ -892,8 +1068,10 @@ class CatalogCardsPhase(IngestionPhase):
             docs = pending[1]
         else:
             try:
+                # read_chunks_payload reads only the chunk docs (no image
+                # bytes/base64): the hash lives in the chunk metadata.
                 docs, _ = await asyncio.to_thread(
-                    chunks.read_chunks,
+                    chunks.read_chunks_payload,
                     getattr(cat, "file_manager", None),
                     source.agent_id,
                     source.chat_id,
@@ -991,9 +1169,10 @@ class CatalogCardsPhase(IngestionPhase):
             VectorMemoryType.DECLARATIVE if donor.chat_id is None else VectorMemoryType.EPISODIC
         )
         try:
-            records, _ = await donor_handler.get_all_tenant_points(
+            records = await _collect_tenant_points(
+                donor_handler,
                 donor_collection,
-                metadata={"source": donor.name, "is_catalogue_card": True},
+                {"source": donor.name, "is_catalogue_card": True},
                 with_vectors=True,
             )
         except Exception as e:  # noqa: BLE001 - a read failure is a miss, never a failure of the phase
@@ -1028,9 +1207,10 @@ class CatalogCardsPhase(IngestionPhase):
         collection = str(
             VectorMemoryType.DECLARATIVE if source.chat_id is None else VectorMemoryType.EPISODIC
         )
-        existing, _ = await handler.get_all_tenant_points(
+        existing = await _collect_tenant_points(
+            handler,
             collection,
-            metadata={"source": source.name, "is_catalogue_card": True},
+            {"source": source.name, "is_catalogue_card": True},
             with_vectors=False,
         )
         new_ids = {point.id for point in new_points}

@@ -132,6 +132,15 @@ if __name__ == "__main__":
     cat_db_settings.get_ingestion_status_keys = _fake_get_ingestion_status_keys
     cat_db_settings.get_settings_by_category = _fake_get_settings_by_category
     cat_db_cruds.settings = cat_db_settings
+    cat_db_ingestions = _types.ModuleType("cat.db.cruds.ingestions")
+
+
+    async def _fake_get_status(agent_id, chat_id, source):
+        return {}
+
+
+    cat_db_ingestions.get_status = _fake_get_status
+    cat_db_cruds.ingestions = cat_db_ingestions
 
     sys.modules["pydantic"] = pydantic_mod
     sys.modules["langchain_core"] = types.ModuleType("langchain_core")
@@ -147,6 +156,7 @@ if __name__ == "__main__":
     sys.modules["cat.db.crud"] = cat_db.crud
     sys.modules["cat.db.cruds"] = cat_db_cruds
     sys.modules["cat.db.cruds.settings"] = cat_db_settings
+    sys.modules["cat.db.cruds.ingestions"] = cat_db_ingestions
 
     # The core ingestion protocol is the source of truth: load the REAL
     # `cat/rabbit_hole/{phases,split}.py` from the host checkout instead of
@@ -193,13 +203,10 @@ if __name__ == "__main__":
     rabbit_hole.__path__ = []
     sys.modules["cat.rabbit_hole"] = rabbit_hole
 
-    _load_core_module("cat.rabbit_hole.diagnosis", "cat/rabbit_hole/diagnosis.py")
-    _load_core_module("cat.rabbit_hole.phases", "cat/rabbit_hole/phases.py")
-    _load_core_module("cat.rabbit_hole.split", "cat/rabbit_hole/split.py")
-
     # `read_source_bytes` returns the bytes the host kept for a source (the
     # uploaded file or the RabbitHole copy); the fake file manager below
-    # implements the same contract.
+    # implements the same contract. The stub is installed BEFORE loading the
+    # core phases module, which imports `cat.rabbit_hole.chunks` at module level.
     chunks_mod = types.ModuleType("cat.rabbit_hole.chunks")
 
     def _fake_read_source_bytes(file_manager, agent_id, chat_id, source):
@@ -215,7 +222,12 @@ if __name__ == "__main__":
         )
 
     chunks_mod.read_source_bytes = _fake_read_source_bytes
+    rabbit_hole.chunks = chunks_mod
     sys.modules["cat.rabbit_hole.chunks"] = chunks_mod
+
+    _load_core_module("cat.rabbit_hole.diagnosis", "cat/rabbit_hole/diagnosis.py")
+    _load_core_module("cat.rabbit_hole.phases", "cat/rabbit_hole/phases.py")
+    _load_core_module("cat.rabbit_hole.split", "cat/rabbit_hole/split.py")
 
     sys.path.insert(0, str(REPO_ROOT))
     try:
@@ -1908,6 +1920,462 @@ if __name__ == "__main__":
         finally:
             cat_alog._run_summary_agent = original_summary_y
             cat_alog._resolve_embedder = original_embedder_y
+
+        # ── (aa) Paged bounded prefix loader: baseline characterization ──────
+        # Pins the current observable behavior on a multi-chunk fixture BEFORE
+        # the paged prefix loader is introduced: full_text (via the summary
+        # prompt), first metadata, card page_content and card point ids.
+        baseline_prompts = []
+
+        async def _baseline_summary(cat, prompt):
+            baseline_prompts.append(prompt)
+            return "BASELINE SUMMARY"
+
+        async def _baseline_embedder(cat):
+            return FakeEmbedder(100000)
+
+        original_summary_aa = cat_alog._run_summary_agent
+        original_embedder_aa = cat_alog._resolve_embedder
+        cat_alog._run_summary_agent = _baseline_summary
+        cat_alog._resolve_embedder = _baseline_embedder
+        try:
+            def _chunk_aa(point_id, text, **meta):
+                return SimpleNamespace(
+                    id=point_id,
+                    payload={"page_content": text, "metadata": meta},
+                )
+
+            stale_meta_aa = {
+                "source": "report.pdf",
+                "chunk_index": 40,
+                "start_index": 30,
+                "is_catalogue_card": True,
+                "is_catalogue_card_segment": True,
+                "full_card": "OLD CARD BODY",
+                "source_chunks": [{"text": "piece"}],
+            }
+            dec_records_aa = [
+                _chunk_aa(
+                    "chunk-b", "BETA CHUNK",
+                    source="report.pdf", chunk_index=1, start_index=10,
+                ),
+                _chunk_aa(
+                    "chunk-a", "ALPHA CHUNK",
+                    source="report.pdf", chunk_index=0, start_index=0,
+                ),
+                _chunk_aa(
+                    "chunk-c", "GAMMA CHUNK",
+                    source="report.pdf", chunk_index=2, start_index=20,
+                ),
+                SimpleNamespace(
+                    id="chunk-stale",
+                    payload={
+                        "page_content": "DELTA STALE CHUNK",
+                        "metadata": stale_meta_aa,
+                    },
+                ),
+                _chunk_aa(
+                    "image-aa", "[Image] report.pdf",
+                    source="report.pdf", image=True,
+                    image_file="report_img.png", chunk_index=4,
+                ),
+                _chunk_aa(
+                    "binary-aa", "%PDF-1.5\n\x00binary",
+                    source="report.pdf", chunk_index=5,
+                ),
+                _chunk_aa(
+                    "other-aa", "OTHER SOURCE",
+                    source="other.pdf", chunk_index=0,
+                ),
+                _chunk_aa(
+                    "empty-aa", "   ",
+                    source="report.pdf", chunk_index=6,
+                ),
+                SimpleNamespace(
+                    id=cat_alog._catalogue_card_point_id("agent", None, "report.pdf"),
+                    payload={
+                        "page_content": "# CATALOGUE CARD\n\nold",
+                        "metadata": {
+                            "source": "report.pdf",
+                            "is_catalogue_card": True,
+                            "full_card": "# CATALOGUE CARD\n\nold",
+                        },
+                    },
+                ),
+            ]
+            eps_records_aa = [
+                _chunk_aa(
+                    "chat-2", "CHAT SECOND",
+                    source="report.pdf", chat_id="chat1",
+                    chunk_index=1, start_index=10,
+                ),
+                _chunk_aa(
+                    "chat-1", "CHAT FIRST",
+                    source="report.pdf", chat_id="chat1",
+                    chunk_index=0, start_index=0,
+                ),
+            ]
+            handler_aa = FakePhaseHandler({DEC: dec_records_aa, EPS: eps_records_aa})
+            cat_aa = FakeCat(FakeFileManager([]), handler_aa, {})
+
+            # (aa-1) _load_source_chunk_groups keeps its return shape/semantics.
+            groups_aa = asyncio.run(
+                cat_alog._load_source_chunk_groups(handler_aa, "report.pdf", "agent")
+            )
+            assert [(g[0], g[1], [r.id for r in g[2]]) for g in groups_aa] == [
+                (DEC, None, ["chunk-a", "chunk-b", "chunk-c", "chunk-stale"]),
+                (EPS, "chat1", ["chat-1", "chat-2"]),
+            ], groups_aa
+            assert "is_catalogue_card" not in stale_meta_aa, (
+                "(aa-1) stale card metadata must be stripped in place"
+            )
+            assert "start_index" not in stale_meta_aa, (
+                "(aa-1) the card-derived start_index must be dropped"
+            )
+            assert stale_meta_aa.get("chunk_index") == 40, (
+                "(aa-1) the chunk must keep its own chunk_index"
+            )
+
+            # (aa-2) The phase builds the same full_text, first metadata, card
+            # page_content and card point ids as the current implementation.
+            result_aa = _run_phase("report.pdf", cat_aa)
+            assert result_aa.status == "done", result_aa
+            assert len(baseline_prompts) == 2, baseline_prompts
+            expected_dec_text = (
+                "ALPHA CHUNK\n\nBETA CHUNK\n\nGAMMA CHUNK\n\nDELTA STALE CHUNK"
+            )
+            expected_eps_text = "CHAT FIRST\n\nCHAT SECOND"
+            assert baseline_prompts[0] == cat_alog._build_summary_prompt(
+                "report.pdf", expected_dec_text, 200
+            ), "(aa-2) DECLARATIVE full_text changed"
+            assert baseline_prompts[1] == cat_alog._build_summary_prompt(
+                "report.pdf", expected_eps_text, 200
+            ), "(aa-2) EPISODIC full_text changed"
+
+            added_aa = dict(handler_aa.added)
+            dec_card_aa = added_aa[DEC][0]
+            eps_card_aa = added_aa[EPS][0]
+            expected_dec_card = (
+                "\n# CATALOGUE CARD\n\n"
+                "## Source file or URL: report.pdf\n\n"
+                "## Initial page\n\n"
+                + expected_dec_text
+                + "\n\n## Summary\n\nBASELINE SUMMARY\n"
+            )
+            expected_eps_card = (
+                "\n# CATALOGUE CARD\n\n"
+                "## Source file or URL: report.pdf\n\n"
+                "## Initial page\n\n"
+                + expected_eps_text
+                + "\n\n## Summary\n\nBASELINE SUMMARY\n"
+            )
+            assert dec_card_aa.payload["page_content"] == expected_dec_card, (
+                "(aa-2) DECLARATIVE card page_content changed"
+            )
+            assert eps_card_aa.payload["page_content"] == expected_eps_card, (
+                "(aa-2) EPISODIC card page_content changed"
+            )
+            assert dec_card_aa.id == cat_alog._catalogue_card_point_id(
+                "agent", None, "report.pdf"
+            ), "(aa-2) DECLARATIVE card id changed"
+            assert eps_card_aa.id == cat_alog._catalogue_card_point_id(
+                "agent", "chat1", "report.pdf"
+            ), "(aa-2) EPISODIC card id changed"
+            dec_meta_aa = dec_card_aa.payload["metadata"]
+            assert dec_meta_aa.get("source") == "report.pdf", dec_meta_aa
+            assert dec_meta_aa.get("start_index") == 0, dec_meta_aa
+            assert "chunk_index" not in dec_meta_aa, dec_meta_aa
+            assert "chat_id" not in dec_meta_aa, dec_meta_aa
+            assert dec_meta_aa.get("is_catalogue_card") is True, dec_meta_aa
+            assert dec_meta_aa.get("full_card") == expected_dec_card, dec_meta_aa
+            eps_meta_aa = eps_card_aa.payload["metadata"]
+            assert eps_meta_aa.get("chat_id") == "chat1", eps_meta_aa
+            assert eps_meta_aa.get("start_index") == 0, eps_meta_aa
+            assert "chunk_index" not in eps_meta_aa, eps_meta_aa
+            assert eps_meta_aa.get("is_catalogue_card") is True, eps_meta_aa
+            assert eps_meta_aa.get("full_card") == expected_eps_card, eps_meta_aa
+
+            # (aa-3) Textual source: bounded prefix decode keeps accented UTF-8.
+            accented_text = "Città è già così àéìòù"
+            accented_bytes = accented_text.encode("utf-8")
+            chunk_accent = _chunk_aa(
+                "chunk-accent", "PARSED ACCENT CHUNK",
+                source="accenti.md", chunk_index=0,
+            )
+            handler_accent = FakePhaseHandler({DEC: [chunk_accent], EPS: []})
+            cat_accent = FakeCat(
+                FakeFileManager([], files={("agent", "accenti.md"): accented_bytes}),
+                handler_accent,
+                {"max_document_chars": 5},
+            )
+            result_accent = _run_phase("accenti.md", cat_accent)
+            assert result_accent.status == "done", result_accent
+            _, accent_points = handler_accent.added[-1]
+            accent_card = accent_points[0].payload["page_content"]
+            accent_initial = accent_card.split("## Initial page\n\n", 1)[1].split(
+                "\n\n## Summary", 1
+            )[0]
+            assert accent_initial.strip() == "Città", (
+                "(aa-3) bounded UTF-8 prefix decode must keep accented characters"
+            )
+
+            # (aa-4) Binary-looking persisted prefix falls back to parsed chunks.
+            binary_bytes = b"%PDF-1.5\n\x00\xff binary garbage"
+            chunk_bin = _chunk_aa(
+                "chunk-bin", "PARSED FALLBACK TEXT",
+                source="fake.txt", chunk_index=0,
+            )
+            handler_bin = FakePhaseHandler({DEC: [chunk_bin], EPS: []})
+            cat_bin = FakeCat(
+                FakeFileManager([], files={("agent", "fake.txt"): binary_bytes}),
+                handler_bin,
+                {},
+            )
+            result_bin = _run_phase("fake.txt", cat_bin)
+            assert result_bin.status == "done", result_bin
+            _, bin_points = handler_bin.added[-1]
+            bin_card = bin_points[0].payload["page_content"]
+            bin_initial = bin_card.split("## Initial page\n\n", 1)[1].split(
+                "\n\n## Summary", 1
+            )[0]
+            assert bin_initial.strip() == "PARSED FALLBACK TEXT", (
+                "(aa-4) a binary-looking persisted prefix must fall back to parsed chunks"
+            )
+            assert "%PDF" not in bin_initial, "(aa-4) binary bytes leaked into the card"
+
+            # (aa-5) Textual source with no persisted bytes falls back to parsed chunks.
+            chunk_nobytes = _chunk_aa(
+                "chunk-nobytes", "PARSED NO BYTES",
+                source="nobytes.md", chunk_index=0,
+            )
+            handler_nobytes = FakePhaseHandler({DEC: [chunk_nobytes], EPS: []})
+            cat_nobytes = FakeCat(FakeFileManager([]), handler_nobytes, {})
+            result_nobytes = _run_phase("nobytes.md", cat_nobytes)
+            assert result_nobytes.status == "done", result_nobytes
+            _, nobytes_points = handler_nobytes.added[-1]
+            nobytes_card = nobytes_points[0].payload["page_content"]
+            nobytes_initial = nobytes_card.split("## Initial page\n\n", 1)[1].split(
+                "\n\n## Summary", 1
+            )[0]
+            assert nobytes_initial.strip() == "PARSED NO BYTES", (
+                "(aa-5) a textual source without persisted bytes must fall back to parsed chunks"
+            )
+        finally:
+            cat_alog._run_summary_agent = original_summary_aa
+            cat_alog._resolve_embedder = original_embedder_aa
+
+        # ── (ab) Paged bounded prefix loader: bounded-call + prefix proofs ────
+        class PagingSpyHandler(FakePhaseHandler):
+            """Paging fake honoring limit/offset with a real next offset + call spy."""
+
+            def __init__(self, by_collection, page_size=2):
+                super().__init__(by_collection)
+                self.page_size = page_size
+                self.calls = []
+
+            async def get_all_tenant_points(
+                self, collection_name, metadata=None, limit=None, offset=None,
+                with_vectors=True,
+            ):
+                self.calls.append({
+                    "collection": collection_name,
+                    "limit": limit,
+                    "offset": offset,
+                    "metadata": dict(metadata or {}),
+                    "with_vectors": with_vectors,
+                })
+                records = self.by_collection.get(collection_name, [])
+                if metadata:
+                    records = [
+                        r for r in records
+                        if all(
+                            ((r.payload or {}).get("metadata", {}) or {}).get(k) == v
+                            for k, v in metadata.items()
+                        )
+                    ]
+                if limit is None:
+                    return list(records), None
+                start = int(offset or 0)
+                page_limit = min(int(limit), self.page_size)
+                page = records[start:start + page_limit]
+                next_offset = (
+                    start + len(page) if start + len(page) < len(records) else None
+                )
+                return page, next_offset
+
+        def _paged_chunk_ab(point_id, text, start_index):
+            return SimpleNamespace(
+                id=point_id,
+                payload={
+                    "page_content": text,
+                    "metadata": {
+                        "source": "paged.pdf",
+                        "chunk_index": start_index // 10,
+                        "start_index": start_index,
+                    },
+                },
+            )
+
+        paged_records_ab = [
+            _paged_chunk_ab(f"p{i}", text, i * 10)
+            for i, text in enumerate(("AAAA", "BBBB", "CCCC", "DDDD", "EEEE"), start=1)
+        ]
+        assert cat_alog._CHUNK_PAGE_SIZE == 500, (
+            "(ab-1) _CHUNK_PAGE_SIZE must be 500"
+        )
+        handler_ab = PagingSpyHandler({DEC: paged_records_ab, EPS: []}, page_size=2)
+        groups_ab = asyncio.run(
+            cat_alog._load_source_chunk_prefix(handler_ab, "paged.pdf", "agent", 15)
+        )
+        assert len(groups_ab) == 1, groups_ab
+        collection_ab, chat_ab, prefix_ab, first_meta_ab = groups_ab[0]
+        assert (collection_ab, chat_ab) == (DEC, None), groups_ab
+        assert [p.payload["page_content"] for p in prefix_ab] == [
+            "AAAA", "BBBB", "CCCC"
+        ], "(ab-1) the prefix must stop after the crossing chunk"
+        assert first_meta_ab == {
+            "source": "paged.pdf", "chunk_index": 1, "start_index": 10,
+        }, first_meta_ab
+        assert all(
+            call["limit"] is not None
+            and call["limit"] <= cat_alog._CHUNK_PAGE_SIZE
+            for call in handler_ab.calls
+        ), handler_ab.calls
+        dec_offsets_ab = [
+            call["offset"] for call in handler_ab.calls
+            if call["collection"] == DEC
+        ]
+        assert dec_offsets_ab == [None, 2, 4, None, 2], (
+            "(ab-1) pass 1 must page to the end and pass 2 must stop once all "
+            "selected ids were found", dec_offsets_ab
+        )
+
+        # (ab-2) _load_source_chunk_groups keeps its shape/semantics and pages.
+        handler_ab2 = PagingSpyHandler({DEC: paged_records_ab, EPS: []}, page_size=2)
+        groups_ab2 = asyncio.run(
+            cat_alog._load_source_chunk_groups(handler_ab2, "paged.pdf", "agent")
+        )
+        assert [(g[0], g[1], [r.id for r in g[2]]) for g in groups_ab2] == [
+            (DEC, None, ["p1", "p2", "p3", "p4", "p5"]),
+        ], groups_ab2
+        assert all(
+            call["limit"] is not None
+            and call["limit"] <= cat_alog._CHUNK_PAGE_SIZE
+            for call in handler_ab2.calls
+        ), handler_ab2.calls
+        assert [
+            call["offset"] for call in handler_ab2.calls
+            if call["collection"] == DEC
+        ] == [None, 2, 4], handler_ab2.calls
+
+        # (ab-3) The phase reads every collection through bounded pages.
+        handler_ab3 = PagingSpyHandler({DEC: paged_records_ab, EPS: []}, page_size=2)
+        cat_ab3 = FakeCat(FakeFileManager([]), handler_ab3, {})
+        result_ab3 = _run_phase("paged.pdf", cat_ab3)
+        assert result_ab3.status == "done", result_ab3
+        assert handler_ab3.calls, "expected phase reads"
+        assert all(
+            call["limit"] is not None
+            and call["limit"] <= cat_alog._CHUNK_PAGE_SIZE
+            for call in handler_ab3.calls
+        ), handler_ab3.calls
+
+        # (ab-4) A source larger than max_document_chars builds only the prefix.
+        prefix_prompts_ab = []
+
+        async def _prefix_summary_ab(cat, prompt):
+            prefix_prompts_ab.append(prompt)
+            return "PREFIX SUMMARY"
+
+        original_summary_ab = cat_alog._run_summary_agent
+        original_embedder_ab = cat_alog._resolve_embedder
+        cat_alog._run_summary_agent = _prefix_summary_ab
+        cat_alog._resolve_embedder = _baseline_embedder
+        try:
+            handler_ab4 = PagingSpyHandler({DEC: paged_records_ab, EPS: []}, page_size=2)
+            cat_ab4 = FakeCat(
+                FakeFileManager([]), handler_ab4, {"max_document_chars": 15}
+            )
+            result_ab4 = _run_phase("paged.pdf", cat_ab4)
+            assert result_ab4.status == "done", result_ab4
+            assert len(prefix_prompts_ab) == 1, prefix_prompts_ab
+            expected_prefix_ab = "AAAA\n\nBBBB\n\nCCCC"[:15] + " [truncated] "
+            assert prefix_prompts_ab[0] == cat_alog._build_summary_prompt(
+                "paged.pdf", expected_prefix_ab, 200
+            ), "(ab-4) the phase must build only the bounded prefix text"
+            _, card_points_ab4 = handler_ab4.added[-1]
+            card_ab4 = card_points_ab4[0].payload["page_content"]
+            initial_ab4 = card_ab4.split("## Initial page\n\n", 1)[1].split(
+                "\n\n## Summary", 1
+            )[0]
+            assert initial_ab4.strip() == expected_prefix_ab.strip(), (
+                "(ab-4) the card initial page must be the bounded prefix"
+            )
+
+            # (ab-5) Only the bounded textual prefix is inspected for binary
+            # content: a NUL beyond max_document_chars must not force the
+            # parsed-chunks fallback.
+            long_bytes_ab = (b"a" * 20) + b"\x00" + (b"b" * 100)
+            chunk_long_ab = SimpleNamespace(
+                id="chunk-long",
+                payload={
+                    "page_content": "PARSED LONG FALLBACK",
+                    "metadata": {"source": "long.txt", "chunk_index": 0},
+                },
+            )
+            handler_ab5 = FakePhaseHandler({DEC: [chunk_long_ab], EPS: []})
+            cat_ab5 = FakeCat(
+                FakeFileManager([], files={("agent", "long.txt"): long_bytes_ab}),
+                handler_ab5,
+                {"max_document_chars": 20},
+            )
+            result_ab5 = _run_phase("long.txt", cat_ab5)
+            assert result_ab5.status == "done", result_ab5
+            _, long_points_ab5 = handler_ab5.added[-1]
+            long_card_ab5 = long_points_ab5[0].payload["page_content"]
+            long_initial_ab5 = long_card_ab5.split("## Initial page\n\n", 1)[1].split(
+                "\n\n## Summary", 1
+            )[0]
+            assert long_initial_ab5.strip() == "a" * 20, (
+                "(ab-5) only the bounded textual prefix must be inspected for binary content"
+            )
+        finally:
+            cat_alog._run_summary_agent = original_summary_ab
+            cat_alog._resolve_embedder = original_embedder_ab
+
+        # ── (ac) Compatibility + failure paths ────────────────────────────────
+        # (ac-1) Existing fakes returning (all_records, None) still work: the
+        # loaders stop ONLY on next_offset is None, never on a short page.
+        handler_ac1 = FakePhaseHandler({DEC: paged_records_ab, EPS: []})
+        groups_ac1 = asyncio.run(
+            cat_alog._load_source_chunk_prefix(handler_ac1, "paged.pdf", "agent", 15)
+        )
+        assert len(groups_ac1) == 1, groups_ac1
+        assert [p.payload["page_content"] for p in groups_ac1[0][2]] == [
+            "AAAA", "BBBB", "CCCC"
+        ], "(ac-1) a fake returning (all_records, None) must still work"
+
+        # (ac-2) A handler read failure keeps the existing error/not_ready mapping.
+        class RaisingHandler(FakePhaseHandler):
+            async def get_all_tenant_points(self, *args, **kwargs):
+                raise RuntimeError("read boom")
+
+        handler_ac2 = RaisingHandler({})
+        cat_ac2 = FakeCat(FakeFileManager([]), handler_ac2, {})
+        result_ac2 = _run_phase("boom.pdf", cat_ac2)
+        assert result_ac2.status == "error", result_ac2
+        assert "RuntimeError: read boom" in (result_ac2.reason or ""), result_ac2
+
+        class TimeoutHandler(FakePhaseHandler):
+            async def get_all_tenant_points(self, *args, **kwargs):
+                raise TimeoutError("read timeout")
+
+        handler_ac3 = TimeoutHandler({})
+        cat_ac3 = FakeCat(FakeFileManager([]), handler_ac3, {})
+        result_ac3 = _run_phase("timeout.pdf", cat_ac3)
+        assert result_ac3.status == "not_ready" and result_ac3.retry_after == 5, (
+            result_ac3
+        )
 
         print("test_catalog_phase: ALL ASSERTIONS PASSED")
 
