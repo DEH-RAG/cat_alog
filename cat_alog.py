@@ -9,6 +9,7 @@ from datetime import datetime
 from pydantic import BaseModel, Field
 from cat import hook, plugin, tool, log, AgenticWorkflowTask
 from cat.rabbit_hole import chunks
+from cat.rabbit_hole.batching import embed_batch_size
 from cat.rabbit_hole.chunks import read_source_bytes
 from cat.rabbit_hole.diagnosis import Finding, PhaseDiagnosis, is_chunk_point
 from cat.rabbit_hole.phases import (
@@ -950,9 +951,20 @@ async def _run_catalog_cards_phase(source: str, cat) -> PhaseResult:
         # copies the metadata, so ``full_card`` survives on every segment).
         # Every segment is marked so a re-embed never re-splits it.
         segments = _segment_card(card, card_metadata, embedder)
-        vectors = await asyncio.to_thread(
-            embedder.embed_documents, [segment.page_content for segment in segments]
-        )
+        # Embed the card segments in bounded slices (embed_batch_size()) so an
+        # oversized card never sends every segment to the embedder in one call.
+        # Vectors are concatenated in slice order, keeping the 1:1 mapping with
+        # ``segments``.
+        batch_size = embed_batch_size()
+        vectors = []
+        for start in range(0, len(segments), batch_size):
+            batch = segments[start:start + batch_size]
+            vectors.extend(
+                await asyncio.to_thread(
+                    embedder.embed_documents,
+                    [segment.page_content for segment in batch],
+                )
+            )
         # Deterministic ids: re-runs upsert the same card instead of accumulating
         # duplicates (add_points_to_tenant is an upsert). The id is carried in
         # the PAYLOAD too, so a re-embed rebuild (which reconstructs points from

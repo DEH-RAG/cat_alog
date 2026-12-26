@@ -192,8 +192,12 @@ if __name__ == "__main__":
     cat_utils.SUFFIX_TO_CRYPT = ()
     sys.modules["cat.utils"] = cat_utils
 
+    # Environment ints read by the core modules loaded below (batching, split).
+    # Tests can set a key here to exercise the real env-driven batch sizes.
+    ENV_INTS = {}
+
     cat_env = _types.ModuleType("cat.env")
-    cat_env.get_env_int = lambda name: None
+    cat_env.get_env_int = lambda name: ENV_INTS.get(name)
     sys.modules["cat.env"] = cat_env
 
     sys.modules["langchain_core.documents"].Document = Document
@@ -225,6 +229,10 @@ if __name__ == "__main__":
     rabbit_hole.chunks = chunks_mod
     sys.modules["cat.rabbit_hole.chunks"] = chunks_mod
 
+    # The core phases module imports `cat.rabbit_hole.batching` at module level;
+    # load the REAL batching module (its `cat.env.get_env_int` is stubbed above)
+    # so the test exercises the same batch-size contract as the host.
+    _load_core_module("cat.rabbit_hole.batching", "cat/rabbit_hole/batching.py")
     _load_core_module("cat.rabbit_hole.diagnosis", "cat/rabbit_hole/diagnosis.py")
     _load_core_module("cat.rabbit_hole.phases", "cat/rabbit_hole/phases.py")
     _load_core_module("cat.rabbit_hole.split", "cat/rabbit_hole/split.py")
@@ -2376,6 +2384,89 @@ if __name__ == "__main__":
         assert result_ac3.status == "not_ready" and result_ac3.retry_after == 5, (
             result_ac3
         )
+
+        # ── (ad) Card segments are embedded in embed_batch_size() slices ──────
+        # F2 finding: the phase used to send every card segment to the embedder
+        # in ONE call. It must slice by embed_batch_size() while keeping the
+        # 1:1 segment -> vector mapping, order and deterministic ids.
+        class SpyEmbedder(FakeEmbedder):
+            def __init__(self, max_tokens=20):
+                super().__init__(max_tokens)
+                self.calls = []
+
+            def embed_documents(self, texts):
+                texts = list(texts)
+                self.calls.append(len(texts))
+                return super().embed_documents(texts)
+
+        spy_embedder_ad = SpyEmbedder(20)
+
+        async def _spy_embedder_ad(cat):
+            return spy_embedder_ad
+
+        async def _long_summary_ad(cat, prompt):
+            return " ".join(f"word{i}" for i in range(300))
+
+        original_summary_ad = cat_alog._run_summary_agent
+        original_embedder_ad = cat_alog._resolve_embedder
+        original_env_ad = dict(ENV_INTS)
+        cat_alog._run_summary_agent = _long_summary_ad
+        cat_alog._resolve_embedder = _spy_embedder_ad
+        ENV_INTS["CAT_INGESTION_EMBED_BATCH_SIZE"] = 2
+        try:
+            chunk_ad = SimpleNamespace(payload={
+                "page_content": "CARD BODY CHUNK",
+                "metadata": {"source": "batch.pdf", "start_index": 0},
+            })
+            handler_ad = FakePhaseHandler({DEC: [chunk_ad], EPS: []})
+            cat_ad = FakeCat(FakeFileManager([]), handler_ad, {})
+            result_ad = _run_phase("batch.pdf", cat_ad)
+            assert result_ad.status == "done", result_ad
+            assert len(handler_ad.added) == 1, handler_ad.added
+            _, points_ad = handler_ad.added[0]
+            assert len(points_ad) > 2, (
+                "(ad) fixture must produce more than one embed batch", len(points_ad)
+            )
+            assert spy_embedder_ad.calls, "(ad) embedder was never called"
+            assert all(size <= 2 for size in spy_embedder_ad.calls), (
+                "(ad) every embed_documents call must be <= embed_batch_size()",
+                spy_embedder_ad.calls,
+            )
+            expected_calls_ad = [2] * (len(points_ad) // 2)
+            if len(points_ad) % 2:
+                expected_calls_ad.append(len(points_ad) % 2)
+            assert spy_embedder_ad.calls == expected_calls_ad, (
+                "(ad) segments must be sliced in embed_batch_size() batches",
+                spy_embedder_ad.calls, expected_calls_ad,
+            )
+            assert sum(spy_embedder_ad.calls) == len(points_ad), (
+                "(ad) every segment must be embedded exactly once",
+                spy_embedder_ad.calls, len(points_ad),
+            )
+            # FakeEmbedder returns [float(len(text))]: the vector of each point
+            # must match its own segment text, proving the 1:1 order mapping.
+            assert [p.vector for p in points_ad] == [
+                [float(len(p.payload["page_content"]))] for p in points_ad
+            ], "(ad) vectors must map 1:1 to segments in order"
+            expected_ids_ad = [
+                cat_alog._catalogue_card_point_id(
+                    "agent", None, "batch.pdf", index,
+                    start_index=p.payload["metadata"].get("start_index"),
+                )
+                for index, p in enumerate(points_ad)
+            ]
+            assert [p.id for p in points_ad] == expected_ids_ad, (
+                "(ad) card ids must be unchanged by batching"
+            )
+            assert all(
+                p.payload["metadata"].get("is_catalogue_card") is True
+                for p in points_ad
+            ), "(ad) every segment must keep the card marker"
+        finally:
+            cat_alog._run_summary_agent = original_summary_ad
+            cat_alog._resolve_embedder = original_embedder_ad
+            ENV_INTS.clear()
+            ENV_INTS.update(original_env_ad)
 
         print("test_catalog_phase: ALL ASSERTIONS PASSED")
 
